@@ -547,6 +547,7 @@ fn bench_slim(
         runtime.block_on(arms::run_slim(config, emitter));
         let (mut plan, mut wave, mut verify, mut done) = (0u64, None, None, None);
         let (mut before, mut after, mut ok, mut tokens, mut requests) = (0, 0, false, 0u64, 0u64);
+        let (mut input_tokens, mut cached_tokens) = (0u64, 0u64);
         let mut dump = String::new();
         // indexio and the repair guards, added up as the screen does.
         let mut tools = Show::new();
@@ -577,8 +578,15 @@ fn bench_slim(
                     after = *after_failed;
                     ok = *after_failed == 0;
                 }
-                Ev::Close { output_tokens, .. } => {
+                Ev::Close {
+                    input_tokens: inp,
+                    cached_tokens: cac,
+                    output_tokens,
+                    ..
+                } => {
                     requests += 1;
+                    input_tokens += inp.unwrap_or(0);
+                    cached_tokens += cac.unwrap_or(0);
                     tokens += output_tokens.unwrap_or(0);
                 }
                 _ => {}
@@ -605,8 +613,14 @@ fn bench_slim(
                 saved["layout_fixes"].as_u64().unwrap_or(0)
             ));
         }
+        let uncached_tokens = input_tokens.saturating_sub(cached_tokens);
+        let cache_pct = if input_tokens > 0 {
+            100.0 * (cached_tokens as f64) / (input_tokens as f64)
+        } else {
+            0.0
+        };
         println!(
-            "{label} total {:.1} plan {:.1} wave {:.1} verify {:.1} rounds {rounds} problems {before}->{after} pass {} tok {tokens} req {requests}{tools} dir {stamp}",
+            "{label} total {:.1} plan {:.1} wave {:.1} verify {:.1} rounds {rounds} problems {before}->{after} pass {} in {input_tokens} cached {cached_tokens} ({cache_pct:.1}%) uncached {uncached_tokens} out {tokens} req {requests}{tools} dir {stamp}",
             seconds(plan, done),
             seconds(plan, Some(wave_at)),
             seconds(wave_at, Some(code_at)),

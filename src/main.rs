@@ -611,6 +611,12 @@ struct SchedulerArgs {
     /// task. Off by default.
     #[arg(long, value_name = "FACTOR")]
     first_token_watchdog: Option<f64>,
+    /// Leader-first prefix-cache stagger cap in milliseconds (0 disables
+    /// staggering for maximum raw concurrency; default 2000 ms for ~5x fewer
+    /// uncached input tokens while releasing siblings 50 ms after the leader's
+    /// first token).
+    #[arg(long, default_value_t = 2_000, value_name = "MS")]
+    prefix_stagger_ms: u64,
 }
 
 #[derive(Args, Clone)]
@@ -751,6 +757,12 @@ impl SchedulerArgs {
             continue_truncated: None,
             continue_runaway_tokens: None,
             file_min_tokens: None,
+            prefix_stagger_ms: (self.prefix_stagger_ms > 0).then_some(self.prefix_stagger_ms),
+            compact_css_deps: true,
+            surgical_deps: true,
+            compact_code_deps: true,
+            batch_small_siblings: true,
+            tail_hedge_min_cps: Some(1_050),
         })
     }
 }
@@ -1161,6 +1173,12 @@ async fn run(mut args: RunArgs) -> Result<()> {
                     density: args.architect_density,
                     quota_pct: args.architect_test_quota,
                     scope_contracts: args.architect_scope_contracts,
+                    deps_first: true,
+                    unified_test_prefix: true,
+                    css_part_exports: Some(4),
+                    scoped_heads: true,
+                    store_in_core: true,
+                    shell_rule: true,
                     ..PlanOptions::default()
                 };
                 let cache_file = args.manifest_cache.as_ref().map(|dir| {
@@ -1212,6 +1230,9 @@ async fn run(mut args: RunArgs) -> Result<()> {
                     skel_compact: args
                         .architect_skel_compact
                         .then(slimtoken::skelcompact::SkelCompact::default),
+                    skip_scaffold_fragments: true,
+                    compact_skeleton_json: true,
+                    fragment_stagger_ms: Some(1_200),
                 };
                 wave = Some(WavePlanning {
                     max_tasks,

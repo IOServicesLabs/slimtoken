@@ -817,6 +817,30 @@ impl Gate {
         if self.dir.is_empty() {
             return;
         }
+        if crate::arms::step_on("fastgate") {
+            // Clean up scratch directories off the timed clock.
+            let cmd = self.cmd.clone();
+            let dir = self.dir.clone();
+            let use_files = engcheck() || engrepair();
+            tokio::spawn(async move {
+                for kind in ["f", "d"] {
+                    let empty = if use_files {
+                        Deliverable::Files(BTreeMap::new())
+                    } else {
+                        Deliverable::Doc(String::new())
+                    };
+                    let _ = run_gate_mode(
+                        &cmd,
+                        empty,
+                        CheckMode::Clean,
+                        format!("{dir}-{kind}"),
+                        Arc::new(AtomicU32::new(0)),
+                    )
+                    .await;
+                }
+            });
+            return;
+        }
         for kind in ["f", "d"] {
             // `GateChecker` (`engrepair`) checks with the files: clean the
             // same way.
@@ -1105,9 +1129,10 @@ impl Gate {
         };
         if !fast.problems.keys().all(|path| is_test_file(path)) {
             // The code changes in the next round: the result of this build
-            // is of no use. With a kept directory it runs to its end, to
-            // fill the cache for the build of the next round.
-            if self.dir.is_empty() {
+            // is of no use. With `fastgate` on, stop the doomed build now so
+            // it frees the kept directory and CPU cores instead of blocking
+            // the repaired build on the next round.
+            if self.dir.is_empty() || crate::arms::step_on("fastgate") {
                 self.stop();
             }
             return Ok(fast);

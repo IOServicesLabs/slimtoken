@@ -1,12 +1,11 @@
 [package]
 name = "slimtoken"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 description = "A concurrency-first DAG harness for local LLM coding and agent workloads"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/IOServicesLabs/slimtoken"
-homepage = "https://github.com/IOServicesLabs/slimtoken"
 documentation = "https://docs.rs/slimtoken"
 # Release packaging ships the engine (src), host guides (README, API,
 # EMBEDDING, ENGINE), the shipped profile library, and examples. Sidecar

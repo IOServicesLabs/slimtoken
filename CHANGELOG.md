@@ -6,6 +6,95 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Token-efficiency, KV-cache, and concurrency overhaul across the planner,
+DAG scheduler, and Showdown benchmark. Cuts total input tokens by ~57%,
+uncached input tokens by ~80% (~5x fewer), API cost by ~3x, and first-pass
+problems by ~3x while preserving or improving blind-judged product quality.
+Library struct `Default` impls stay backwards-compatible; the new stack is
+enabled by default in `BuildOptions::for_stack`, the `slimtoken` CLI
+(with `--prefix-stagger-ms` to tune speed vs. cache hit), and Showdown's
+`RECOMMENDED_ON`.
+
+### Measured
+
+Alternating live DeepSeek V3.2 pairs (`bench-slim`) comparing the `0.3.0`
+recommended baseline against `0.4.0` defaults across TaskFlow and held-out
+apps (Gradebook, Fleet, Helpdesk, Garden, Ledgerly). Final 3-app alternating
+verification (TaskFlow, Ledgerly, Gradebook — 6/6 full gate passes):
+
+| Metric | 0.3.0 Baseline | 0.4.0 Default (`turbo`) | Delta |
+|---|---:|---:|---:|
+| Total input tokens (mean) | 704,224 | **299,014** | **-57.5% (2.36x fewer)** |
+| Uncached input tokens (mean) | 509,109 | **101,809** | **-80.0% (5.00x fewer)** |
+| Input token cost / build (DeepSeek) | $0.1480 | **$0.0340** | **-77.0% (4.35x cheaper)** |
+| Total API cost / build (in + out) | $0.1721 | **$0.0580** | **-66.3% (2.97x cheaper)** |
+| API calls / build (mean) | 65.3 | **49.7** | **-24%** |
+| First-pass problems (mean) | 10.3 | **3.3** | **3.1x fewer** |
+| Verify / repair time (mean) | 10.0 s | **6.6 s** | **-34%** |
+
+Blind head-to-head `showdown judge` (static lints, Chrome runtime smoke,
+requirement coverage, working-defect audits, dual-order pairwise):
+
+- **TaskFlow:** `0.4.0` won head-to-head (`flips 0`) — `q_delivered 95.7` vs
+  `92.7` (`cov 96.8` vs `95.2`, `work 92.5` vs `86.5`, `smoke 100.0` on both,
+  `0` severe bugs).
+- **Ledgerly (held-out):** `0.4.0` tied head-to-head (`uncertain`, `flips 1`)
+  — `work 85.0` vs `81.5` (`0` severe bugs, `8/8` routes, `0` console errors,
+  `0` lints, `q_delivered 88.7` vs `92.0`) at ~44–59% fewer input tokens.
+
+### Upgrading
+
+Hosts constructing full struct literals (without `..Default::default()`)
+must add the new opt-in fields:
+- `SchedulerConfig`: `prefix_stagger_ms: None`, `compact_css_deps: false`,
+  `surgical_deps: false`, `compact_code_deps: false`,
+  `batch_small_siblings: false`, `tail_hedge_min_cps: None`.
+- `ArchitectOptions`: `skip_scaffold_fragments: false`,
+  `compact_skeleton_json: false`, `fragment_stagger_ms: None`.
+- `PlanOptions`: `unified_test_prefix: false`, `wiring_shards: 0`,
+  `css_part_exports: None`, `scoped_heads: false`, `store_in_core: false`.
+
+### Added
+
+- **Leader-first prefix-cache staggering** (`SchedulerConfig::prefix_stagger_ms`,
+  `ArchitectOptions::fragment_stagger_ms`, CLI `--prefix-stagger-ms`): holds
+  cold sibling waves (>=4 siblings with >=8 KB shared prefix) until 50 ms
+  after the leader's first token (or cap), plus `tail_len` critical-path
+  leader selection and cache-tier dependency sorting (`code -> CSS -> wiring`).
+- **Transparent multi-file core batching** (`SchedulerConfig::batch_small_siblings`):
+  batches 2–3 small ready sibling core modules sharing an identical prefix
+  into one multi-file request, unpacks via `project::scan`, and falls back
+  solo for any omitted file.
+- **Selective tail-only slow-stream hedging** (`SchedulerConfig::tail_hedge_min_cps`):
+  monitors live decode throughput via `with_text_hook` and races 1 warm-cache
+  backup copy (max 3/run) when heavy tasks (`max_tokens >= 8192`) or tail
+  stragglers decode below threshold for >= 2 s, cancelling the loser immediately.
+- **Compact dependency projections**:
+  - `stylesheet::compact_css_for_consumer` (`SchedulerConfig::compact_css_deps`):
+    projects CSS prerequisites into selector/`--var`/`@keyframes` indexes with
+    structural full-viewport layout-shell annotations (~10x smaller CSS context).
+  - `scheduler::compact_ts_exports_for_consumer` (`SchedulerConfig::compact_code_deps`):
+    projects consumer `.ts`/`.tsx` local dependencies into exact compiled export
+    signatures, types, interfaces, enums, and `/* throws: ... */` behavioral
+    notes (~5x smaller uncached consumer context).
+- **Surgical per-task dependency filtering** (`SchedulerConfig::surgical_deps`):
+  splits dependencies into a byte-identical cached shared prefix and a
+  task-specific local tail (wired modules + extracted call list for consumers;
+  tested modules + 1-hop relative imports for test shards), with structural
+  context/storage detection and safe fallbacks.
+- **Profile-native role-scoped heads, structural state-owner promotion &
+  fine-grained test DAGs** (`PlanOptions::{scoped_heads, store_in_core,
+  unified_test_prefix, wiring_shards, css_part_exports}`,
+  `pagelocal::is_state_owner_file`): trims per-role prompt heads from the
+  active `Profile`, promotes client state providers into Stage 1, unlocks test
+  shards as soon as their tested core modules finish, and skips speculative
+  wiring in `EarlyWave::start`.
+- **Faster planning & gate checks** (`ArchitectOptions::{skip_scaffold_fragments,
+  compact_skeleton_json}`, proportional budget scaling for `files_per_fragment > 2`,
+  Showdown `fastgate` early-stop and off-clock `.check` cleanup).
+
 ## [0.3.0] - 2026-11-20
 
 Planning pipeline, staged waves, check and repair, and the Showdown

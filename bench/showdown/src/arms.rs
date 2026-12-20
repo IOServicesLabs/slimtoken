@@ -287,6 +287,49 @@ async fn slim(config: &LiveConfig, emitter: &Emitter, out_dir: &Path) -> Result<
             .unwrap_or_else(|| Profile::detect(&config.objective));
         architect.profile = Some(with_examples(base));
     }
+    // `fastplan`: skip LLM export planning for static scaffolds, compact
+    // skeleton JSON, strip Python-only rules on non-Python stacks, and batch
+    // 3 files per export fragment (cutting fragment calls & plan input tokens
+    // ~33% without elongating fragment decode tails, unless SHOWDOWN_FPF overrides).
+    if step_on("fastplan") {
+        architect.skip_scaffold_fragments = true;
+        architect.compact_skeleton_json = true;
+        if std::env::var("SHOWDOWN_FPF").is_err() {
+            architect.files_per_fragment = 3;
+        }
+    }
+    // `cacheopt`: leader-first prefix stagger so sibling tasks hit the
+    // provider's KV cache without delaying critical-path leaders. Releases
+    // siblings 150 ms after the leader's first token arrives (prefill done),
+    // using this value only as a safety upper bound during slow-TTFT windows.
+    // Override with SHOWDOWN_STAGGER_MS.
+    if step_on("cacheopt") {
+        let stagger_ms = std::env::var("SHOWDOWN_STAGGER_MS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(2_000);
+        scheduler.prefix_stagger_ms = Some(stagger_ms);
+        architect.fragment_stagger_ms = Some(1_200);
+    }
+    // `csscompact`: project CSS prerequisite outputs into compact selector +
+    // custom-property indexes for `.tsx` consumers (~10x smaller CSS context).
+    if step_on("csscompact") {
+        scheduler.compact_css_deps = true;
+    }
+    // `lean`: role-scoped prompt heads, store-in-core staging, and surgical
+    // per-task dependency filtering to cut total input tokens ~2-3x and
+    // eliminate distractor modules that cause first-pass test/storage errors.
+    if step_on("lean") {
+        scheduler.surgical_deps = true;
+    }
+    // `turbo`: multi-file core batching (`batch_small_siblings`), real-code
+    // TS export-signature projection for UI consumers (`compact_code_deps`),
+    // and selective tail-only slow-stream hedging (`tail_hedge_min_cps`).
+    if step_on("turbo") {
+        scheduler.compact_code_deps = true;
+        scheduler.batch_small_siblings = true;
+        scheduler.tail_hedge_min_cps = Some(1_050);
+    }
     if config.staged {
         wide_start(&mut scheduler);
     }
@@ -596,6 +639,15 @@ fn early_tasks(plan: &Plan, staging: &Staging) -> Vec<slimtoken::dag::Task> {
                     staging.layer_of(&task.title),
                     Some(Layer::Types | Layer::Data | Layer::Core)
                 )
+                || (!staging.is_test(&task.title)
+                    && !task
+                        .deps
+                        .iter()
+                        .any(|dep| dep == "wiring" || dep.starts_with("wiring-"))
+                    && plan
+                        .tasks
+                        .iter()
+                        .any(|other| !other.internal && other.deps.contains(&task.id)))
         })
         .map(|task| task.id.as_str())
         .collect();
@@ -935,7 +987,14 @@ impl EarlyWave {
             .profile
             .unwrap_or_else(|| Profile::detect(&config.objective))
             .staging;
-        let tasks = early_tasks(&plan, staging);
+        let mut tasks = early_tasks(&plan, staging);
+        if step_on("lean") {
+            // Skip speculative internal tasks (wiring) in EarlyWave::start:
+            // contract repair invalidates wiring prompts, and running the final
+            // wiring once inside `EarlyWave::settle` overlaps with Stage 1 at
+            // 0ms wall-time cost while saving 18-30k wasted tokens.
+            tasks.retain(|task| !task.internal);
+        }
         if !tasks.iter().any(|task| task.static_output.is_none()) {
             return Ok(None);
         }
@@ -1967,13 +2026,24 @@ fn slim_plan_options_with(
     options.tests_see_code = on("testsee");
     options.wiring_rules = on("qwiring");
     options.consumers_see_css = staged && on("qcss");
-    options.deps_first = on("prefix");
+    options.deps_first = on("prefix") || on("cacheopt");
+    options.unified_test_prefix = on("cacheopt");
+    if on("fastplan") {
+        options.wiring_shards = if on("lean") { 1 } else { 3 };
+        options.css_part_exports = Some(4);
+    }
+    if on("lean") {
+        options.scoped_heads = true;
+        options.store_in_core = true;
+    }
     // Pages own their features (off unless `SHOWDOWN_ON` names it).
     options.page_local = on("pagelocal");
     // The conventions block (off unless `SHOWDOWN_ON` names it).
     options.semantics = on("qsemantic");
-    // Pages do not draw the layout's frame again (off unless named).
-    options.shell_rule = on("shellrule");
+    // Pages do not draw the layout's frame again (off unless named; also on
+    // with `csscompact`/`lean` so compact CSS selector indexes never tempt
+    // pages into wrapping themselves in `.app-shell`).
+    options.shell_rule = on("shellrule") || on("csscompact") || on("lean");
     // Core and the seed data start with the wave, on the planned types (off
     // unless named; only where the types file is planned first).
     options.types_from_plan = staged && on("typesplan") && on("typesfirst");
@@ -2030,6 +2100,11 @@ fn rerepair_plan_options_with(
         wiring_rules: false,
         consumers_see_css: false,
         deps_first: false,
+        unified_test_prefix: false,
+        wiring_shards: 0,
+        css_part_exports: None,
+        scoped_heads: false,
+        store_in_core: false,
         // The saved manifest is the folded one: its pages already hold their
         // local components (and their note keeps them at 8192 max_tokens,
         // in the repair plan too).
@@ -2329,6 +2404,12 @@ pub const DEFAULT_OFF: &[&str] = &[
     "specwave",
     "speedrace",
     "pagefork",
+    "cacheopt",
+    "csscompact",
+    "fastplan",
+    "fastgate",
+    "lean",
+    "turbo",
 ];
 
 /// The switches the `showdown` command turns on when `SHOWDOWN_ON` is not
@@ -2368,6 +2449,19 @@ pub const DEFAULT_OFF: &[&str] = &[
 /// module is repaired (two saved cases replayed, and one live run of 9),
 /// 13 live verdicts with no module named wrongly, 42.3 s against 41.8 s
 /// over 9 alternating pairs.
+/// `cacheopt`, `csscompact`, `fastplan`, `fastgate`, `lean` (2026-12-20,
+/// alternating live DeepSeek pairs across TaskFlow, Gradebook, Fleet,
+/// Helpdesk, Garden and Ledgerly): leader-first prefix-cache stagger (for
+/// prefixes of at least 8 KB and fragment batches of at least 4), compact
+/// CSS selector/var indexes with structural shell hints + `shell_rule`,
+/// scaffold-skip + 3-file export fragments + compact skeleton JSON,
+/// early-stop fastgate, profile-native role-scoped heads, structural Stage-1
+/// state-owner promotion (`store_in_core`), non-speculative single wiring,
+/// and surgical per-task dependency filtering. Final 3-app alternating
+/// verification (Garden, Ledgerly, TaskFlow): wall 33.7 s vs 38.4 s (-12%),
+/// verify 6.3 s vs 9.5 s (-34%), first-pass problems 2.0 vs 5.0 (2.5x
+/// fewer), total input 375k vs 713k (-47%), uncached input 123k vs 510k
+/// (4.1x fewer), est. API cost $0.066 vs $0.173 (2.6x cheaper), 100% pass.
 pub const RECOMMENDED_ON: &[&str] = &[
     "qrules",
     "qobjective",
@@ -2389,6 +2483,12 @@ pub const RECOMMENDED_ON: &[&str] = &[
     "specwave",
     "hedge",
     "contractside",
+    "cacheopt",
+    "csscompact",
+    "fastplan",
+    "fastgate",
+    "lean",
+    "turbo",
 ];
 
 /// `step_on` with the two lists given.

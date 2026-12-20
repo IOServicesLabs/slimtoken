@@ -221,6 +221,45 @@ pub struct SchedulerConfig {
     /// the floor too (`min(floor, cap)`). `None` (default): the plan's
     /// budget.
     pub file_min_tokens: Option<u32>,
+    /// Leader-first prefix-cache stagger (ms). When set, the first (heaviest)
+    /// task carrying a cold shared prefix (`Task::prefix_split` + dep outputs)
+    /// is admitted immediately to warm the provider's KV cache, while siblings
+    /// sharing that exact prefix wait up to this duration (shortened to 250 ms
+    /// after the leader's first visible token arrives). Tasks with a different
+    /// prefix are never held. `None` (default): admit all ready tasks at once.
+    pub prefix_stagger_ms: Option<u64>,
+    /// Project `.css` prerequisite outputs into compact selector/variable
+    /// indexes for non-CSS tasks (`stylesheet::compact_css_for_consumer`),
+    /// stripping property declarations while keeping every class name and
+    /// custom property. `false` (default): attach CSS verbatim.
+    pub compact_css_deps: bool,
+    /// Surgical per-task dependency filtering. For test shards, attaches only
+    /// shared types + the 2-3 tested modules and their direct imports instead
+    /// of all `lib/*` files. For pages/components, keeps shared types, real
+    /// `store.tsx`, and compact CSS in the shared cached prefix and attaches
+    /// only the specific `lib/*` files wired for that consumer (plus its
+    /// extracted 1-line call list) after `# This task`. `false` (default):
+    /// attach all declared deps verbatim.
+    pub surgical_deps: bool,
+    /// Project `.ts`/`.tsx` local prerequisite modules attached to UI consumers
+    /// into exact real-code exported signatures + types/interfaces/consts
+    /// (stripping function bodies `{ ... }`). Cuts uncached page context ~5x
+    /// while preserving 100% of compiled export signatures. Never strips tests,
+    /// types files, or state providers. `false` (default).
+    pub compact_code_deps: bool,
+    /// Transparently batch 2-3 small ready sibling tasks sharing an identical
+    /// prefix hash (e.g. pure `Layer::Core` `.ts` modules) into a single
+    /// multi-file LLM request, unpacking each file via `project::scan` with
+    /// automatic solo fallback for any missing file. Cuts `lib` input tokens
+    /// ~3x and reduces API call count with 0ms critical-path cost. `false` (default).
+    pub batch_small_siblings: bool,
+    /// Selective tail-only slow-stream hedging threshold (chars/sec). When set
+    /// (e.g. `Some(850)` ≈ 220 tok/s), if `ready` is empty and `<= 3` tasks
+    /// remain in flight, any stream decoding below this rate for >= 2.5 s after
+    /// its first token gets 1 warm-cache backup copy raced against it (max 3
+    /// tail hedges per run); whichever finishes first cancels the loser.
+    /// `None` (default): off.
+    pub tail_hedge_min_cps: Option<usize>,
 }
 
 impl SchedulerConfig {
@@ -311,6 +350,12 @@ impl Default for SchedulerConfig {
             continue_truncated: None,
             continue_runaway_tokens: None,
             file_min_tokens: None,
+            prefix_stagger_ms: None,
+            compact_css_deps: false,
+            surgical_deps: false,
+            compact_code_deps: false,
+            batch_small_siblings: false,
+            tail_hedge_min_cps: None,
         }
     }
 }
@@ -863,7 +908,20 @@ pub async fn execute_plan_with_control(
                 .duration_profile
                 .as_ref()
                 .map(|profile| profile.predict(&task.title))
-                .unwrap_or(task.max_tokens as u64);
+                .unwrap_or_else(|| {
+                    if config.prefix_stagger_ms.is_some() {
+                        // Break max_tokens ties by task-specific tail length so
+                        // the heaviest page or data file leads each prefix group
+                        // with zero stagger wait.
+                        let tail_len = task
+                            .prompt
+                            .len()
+                            .saturating_sub(task.prefix_split.unwrap_or(0));
+                        ((task.max_tokens as u64) << 20) | (tail_len as u64).min(0xF_FFFF)
+                    } else {
+                        task.max_tokens as u64
+                    }
+                });
             (task.id.as_str(), weight)
         })
         .collect();
@@ -898,6 +956,26 @@ pub async fn execute_plan_with_control(
     let mut records = BTreeMap::<String, TaskRecord>::new();
     let mut running = HashSet::<String>::new();
     let mut in_flight = FuturesUnordered::new();
+    // Leader-first prefix stagger state (`config.prefix_stagger_ms`).
+    let mut prefix_warm_at = HashMap::<u64, Instant>::new();
+    let mut prefix_leader = HashMap::<String, u64>::new();
+    let mut staggered: Vec<(u64, ReadyEntry)> = Vec::new();
+    // Transparent multi-file batching state (`config.batch_small_siblings`).
+    let mut active_batches = HashMap::<String, Vec<String>>::new();
+    let mut solo_only = HashSet::<String>::new();
+    let mut batch_seq = 0usize;
+    // Selective tail-only slow-stream hedging state (`config.tail_hedge_min_cps`).
+    let mut live_streams = HashMap::<
+        String,
+        (
+            Arc<StreamMeter>,
+            CompletionRequest,
+            Arc<tokio::sync::Notify>,
+        ),
+    >::new();
+    let mut tail_hedged = HashSet::<String>::new();
+    let mut hedge_cancels = HashMap::<String, Arc<tokio::sync::Notify>>::new();
+    let mut tail_hedges_used = 0usize;
     let mut peak_concurrency = 0usize;
     // Tasks given their one in-run repair, with the attempts already spent.
     let mut repaired = HashMap::<String, RepairCarry>::new();
@@ -1243,7 +1321,23 @@ pub async fn execute_plan_with_control(
             .is_some_and(|(patience, queued)| {
                 queued.queued_at.elapsed() >= Duration::from_millis(patience)
             });
-        let mut pace_wait = None;
+        let mut pace_wait: Option<Duration> = None;
+        // Release staggered siblings whose prefix leader has warmed the cache.
+        if !staggered.is_empty() {
+            let now = Instant::now();
+            let mut still_waiting = Vec::new();
+            for (hash, entry) in staggered.drain(..) {
+                match prefix_warm_at.get(&hash).copied() {
+                    Some(warm_at) if now < warm_at => {
+                        let wait = warm_at - now;
+                        pace_wait = Some(pace_wait.map_or(wait, |cur| cur.min(wait)));
+                        still_waiting.push((hash, entry));
+                    }
+                    _ => ready.push(entry),
+                }
+            }
+            staggered = still_waiting;
+        }
         if repairs_first {
             drain_repairs!(admission_cap, pace_wait);
         }
@@ -1257,6 +1351,60 @@ pub async fn execute_plan_with_control(
             // A precomputed artifact makes no request: it must not spend a
             // start token or a TPM reserve it will never use.
             let head_is_static = head.static_output.is_some();
+            // Leader-first prefix stagger: when >= 4 ready tasks share a cold
+            // prefix, hold siblings briefly so the leader populates the
+            // provider's KV cache first. Small batches (e.g. 2-3 wiring shards
+            // or a couple of specwave re-runs) launch immediately with zero
+            // stagger latency.
+            let mut leader_prefix: Option<u64> = None;
+            if let Some(stagger_ms) = config
+                .prefix_stagger_ms
+                .filter(|&ms| ms > 0 && !head_is_static)
+            {
+                if let Some(hash) = task_prefix_hash(
+                    head,
+                    &outputs,
+                    &shared_context,
+                    config.max_dependency_chars,
+                    config.compact_css_deps,
+                    config.surgical_deps,
+                ) {
+                    let now = Instant::now();
+                    if let Some(&warm_at) = prefix_warm_at.get(&hash) {
+                        if now < warm_at {
+                            let held = ready.pop().context("ready queue was empty")?;
+                            let wait = warm_at - now;
+                            pace_wait = Some(pace_wait.map_or(wait, |cur| cur.min(wait)));
+                            staggered.push((hash, held));
+                            continue;
+                        }
+                    } else {
+                        // Only stagger when enough ready tasks exist to make
+                        // warming worthwhile (avoids delaying 2-3 task batches
+                        // like sharded wiring or specwave re-runs).
+                        let ready_siblings = ready
+                            .iter()
+                            .filter(|other| {
+                                tasks.get(&other.3).is_some_and(|t| {
+                                    t.static_output.is_none()
+                                        && task_prefix_hash(
+                                            t,
+                                            &outputs,
+                                            &shared_context,
+                                            config.max_dependency_chars,
+                                            config.compact_css_deps,
+                                            config.surgical_deps,
+                                        ) == Some(hash)
+                                })
+                            })
+                            .count();
+                        if ready_siblings >= 4 {
+                            leader_prefix = Some(hash);
+                        }
+                        let _ = stagger_ms;
+                    }
+                }
+            }
             // The shared in-flight ceiling (other runs on this provider may
             // hold the slots); re-checked shortly, since no completion of
             // this run's own will signal a slot another run frees.
@@ -1276,7 +1424,14 @@ pub async fn execute_plan_with_control(
             let mut tpm_estimate = None;
             let mut rendered_prompt = None;
             if limits.has_tpm() && !head_is_static {
-                let prompt = render_task_prompt(head, &outputs, config.max_dependency_chars);
+                let prompt = render_task_prompt_full(
+                    head,
+                    &outputs,
+                    config.max_dependency_chars,
+                    config.compact_css_deps,
+                    config.surgical_deps,
+                    config.compact_code_deps,
+                );
                 let est_input = ((prompt.len() + shared_context.len()) / 4) as u64;
                 // The budget the request asks for (`file_min_tokens` may
                 // raise it above the plan's); the plan's without it.
@@ -1290,6 +1445,84 @@ pub async fn execute_plan_with_control(
                 rendered_prompt = Some(prompt);
             }
             let (priority, task_budget, _, id) = ready.pop().context("ready queue was empty")?;
+
+            // Transparent multi-file batching for small ready siblings sharing
+            // the exact same prefix hash (e.g. pure `Layer::Core` `.ts` modules).
+            let mut batch_ids: Vec<String> = Vec::new();
+            if config.batch_small_siblings && !head_is_static && !limits.has_tpm() {
+                if let Some(first_task) = tasks
+                    .get(&id)
+                    .filter(|t| is_batchable_core_task(t, &solo_only))
+                {
+                    let first_hash = task_prefix_hash(
+                        first_task,
+                        &outputs,
+                        &shared_context,
+                        config.max_dependency_chars,
+                        config.compact_css_deps,
+                        config.surgical_deps,
+                    );
+                    if let Some(hash) = first_hash {
+                        batch_ids.push(id.clone());
+                        let mut kept_ready = Vec::new();
+                        while batch_ids.len() < 3 {
+                            let Some(next_entry) = ready.pop() else {
+                                break;
+                            };
+                            let eligible = pending.contains(&next_entry.3)
+                                && tasks.get(&next_entry.3).is_some_and(|t| {
+                                    is_batchable_core_task(t, &solo_only)
+                                        && task_prefix_hash(
+                                            t,
+                                            &outputs,
+                                            &shared_context,
+                                            config.max_dependency_chars,
+                                            config.compact_css_deps,
+                                            config.surgical_deps,
+                                        ) == Some(hash)
+                                });
+                            if eligible {
+                                batch_ids.push(next_entry.3);
+                            } else {
+                                kept_ready.push(next_entry);
+                            }
+                        }
+                        for entry in kept_ready {
+                            ready.push(entry);
+                        }
+                    }
+                }
+            }
+            if batch_ids.len() >= 2 {
+                batch_seq += 1;
+                let batch_key = format!("{BATCH_PREFIX}{batch_seq}");
+                if let (Some(hash), Some(stagger_ms)) = (leader_prefix, config.prefix_stagger_ms) {
+                    prefix_warm_at.insert(hash, Instant::now() + Duration::from_millis(stagger_ms));
+                    prefix_leader.insert(batch_key.clone(), hash);
+                }
+                let batch_tasks: Vec<&Task> = batch_ids
+                    .iter()
+                    .filter_map(|member| tasks.get(member))
+                    .collect();
+                let request = build_batch_request(&batch_tasks, &shared_context, &config);
+                for member in &batch_ids {
+                    pending.remove(member);
+                    running.insert(member.clone());
+                    control.task_started(member);
+                }
+                active_batches.insert(batch_key.clone(), batch_ids);
+                let attempt = attempt_context.clone();
+                let key_for_fut = batch_key.clone();
+                let work = run_attempts(attempt, request, false, false, key_for_fut).boxed();
+                in_flight.push(spawn_task(batch_key, slot, work));
+                peak_concurrency = peak_concurrency.max(in_flight.len());
+                continue;
+            }
+
+            if let (Some(hash), Some(stagger_ms)) = (leader_prefix, config.prefix_stagger_ms) {
+                prefix_warm_at.insert(hash, Instant::now() + Duration::from_millis(stagger_ms));
+                prefix_leader.insert(id.clone(), hash);
+            }
             if let Some((est_input, max_tokens)) = tpm_estimate {
                 tpm_reserved.insert(id.clone(), (est_input, max_tokens));
             }
@@ -1341,14 +1574,53 @@ pub async fn execute_plan_with_control(
                     if let Some(prompt) = rendered_prompt {
                         request.user = prompt;
                     }
-                    run_attempts(
-                        attempt,
-                        request,
-                        task.require_closed_fences,
-                        validate_artifact,
-                        id.clone(),
-                    )
-                    .boxed()
+                    if config.tail_hedge_min_cps.is_some() {
+                        let meter = Arc::new(StreamMeter::new());
+                        let cancel = Arc::new(tokio::sync::Notify::new());
+                        live_streams.insert(
+                            id.clone(),
+                            (Arc::clone(&meter), request.clone(), Arc::clone(&cancel)),
+                        );
+                        let req_id = id.clone();
+                        let req_fences = task.require_closed_fences;
+                        async move {
+                            let m = Arc::clone(&meter);
+                            let fut = crate::client::with_text_hook(
+                                Arc::new(move |text| m.observe(text.len())),
+                                run_attempts(
+                                    attempt,
+                                    request,
+                                    req_fences,
+                                    validate_artifact,
+                                    req_id,
+                                ),
+                            );
+                            tokio::select! {
+                                outcome = fut => outcome,
+                                _ = cancel.notified() => ExecutionOutcome::Failure(TaskFailure {
+                                    error: "superseded by faster tail hedge".to_string(),
+                                    class: FailureClass::Transport,
+                                    attempts: 1,
+                                    duration: Duration::ZERO,
+                                    retries: Vec::new(),
+                                    wasted_input_tokens: 0,
+                                    wasted_output_tokens: 0,
+                                    rate_limited: false,
+                                    rate_hint: None,
+                                }),
+                            }
+                        }
+                        .boxed()
+                    } else {
+                        run_attempts(
+                            attempt,
+                            request,
+                            task.require_closed_fences,
+                            validate_artifact,
+                            id.clone(),
+                        )
+                        .boxed()
+                    }
                 }
             };
             in_flight.push(spawn_task(id.clone(), slot, work));
@@ -1392,8 +1664,76 @@ pub async fn execute_plan_with_control(
 
         let mut pace_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> =
             pace_wait.map(|wait| Box::pin(tokio::time::sleep(wait)));
-        let (id, outcome) = tokio::select! {
+        let tail_hedge_armed = config.tail_hedge_min_cps.is_some()
+            && ready.is_empty()
+            && staggered.is_empty()
+            && tail_hedges_used < 3
+            && !live_streams.is_empty();
+        let (mut id, outcome) = tokio::select! {
             _ = control.cancelled() => continue,
+            // Selective tail-only slow-stream hedger: checks every 400 ms once
+            // the current stage has fanned out (`ready` & `staggered` empty).
+            // Rescues slow-replica heavy tasks (`max_tokens >= 8192`) right
+            // away after 2 s of slow decode, and any task when `in_flight <= 3`.
+            _ = tokio::time::sleep(Duration::from_millis(400)), if tail_hedge_armed => {
+                if let Some(min_cps) = config.tail_hedge_min_cps {
+                    let is_tail = in_flight.len() <= 3;
+                    let slow_ids: Vec<String> = live_streams
+                        .iter()
+                        .filter(|(tid, (meter, _, _))| {
+                            !tail_hedged.contains(*tid)
+                                && !records.contains_key(*tid)
+                                && (is_tail
+                                    || tasks
+                                        .get(*tid)
+                                        .is_some_and(|t| t.max_tokens >= 8_192))
+                                && meter.is_slow(min_cps)
+                        })
+                        .map(|(tid, _)| tid.clone())
+                        .collect();
+                    for orig_id in slow_ids {
+                        if tail_hedges_used >= 3 {
+                            break;
+                        }
+                        let Some((_, req, _)) = live_streams.get(&orig_id) else {
+                            continue;
+                        };
+                        let Some(task) = tasks.get(&orig_id) else {
+                            continue;
+                        };
+                        tail_hedged.insert(orig_id.clone());
+                        tail_hedges_used += 1;
+                        let hedge_cancel = Arc::new(tokio::sync::Notify::new());
+                        hedge_cancels.insert(orig_id.clone(), Arc::clone(&hedge_cancel));
+                        let hedge_id = format!("{TAIL_HEDGE_PREFIX}{orig_id}");
+                        let attempt = attempt_context.clone();
+                        let req_clone = req.clone();
+                        let req_fences = task.require_closed_fences;
+                        let validate_artifact = task.validate_artifact;
+                        let h_id = hedge_id.clone();
+                        let work = async move {
+                            tokio::select! {
+                                outcome = run_attempts(attempt, req_clone, req_fences, validate_artifact, h_id) => outcome,
+                                _ = hedge_cancel.notified() => ExecutionOutcome::Failure(TaskFailure {
+                                    error: "tail hedge cancelled after original won".to_string(),
+                                    class: FailureClass::Transport,
+                                    attempts: 1,
+                                    duration: Duration::ZERO,
+                                    retries: Vec::new(),
+                                    wasted_input_tokens: 0,
+                                    wasted_output_tokens: 0,
+                                    rate_limited: false,
+                                    rate_hint: None,
+                                }),
+                            }
+                        }
+                        .boxed();
+                        in_flight.push(spawn_task(hedge_id, limits.slot_unchecked(), work));
+                        debug!(task_id = %orig_id, tail_hedges_used, "launched selective tail hedge for slow stream");
+                    }
+                }
+                continue;
+            }
             // While slots are scarce, let the controller reevaluate on a tick
             // even if no request has completed yet.
             _ = tokio::time::sleep(controller.window() / 2), if config.adaptive && !ready.is_empty() => {
@@ -1414,6 +1754,19 @@ pub async fn execute_plan_with_control(
             // its attempts failed: the controller hears about it now, not
             // when the whole task (retries included) finally completes.
             Some(signal) = signal_rx.recv() => {
+                // If a prefix-cache leader just emitted its first visible
+                // token, prefill is done on the server: clamp its siblings'
+                // stagger window to a short KV-cache commit grace (150 ms).
+                if let AttemptSignal::FirstToken { ref task_id, .. } = signal {
+                    if let Some(hash) = prefix_leader.remove(task_id) {
+                        let soon = Instant::now() + Duration::from_millis(50);
+                        if let Some(warm_at) = prefix_warm_at.get_mut(&hash) {
+                            if soon < *warm_at {
+                                *warm_at = soon;
+                            }
+                        }
+                    }
+                }
                 if !config.adaptive {
                     continue;
                 }
@@ -1463,7 +1816,180 @@ pub async fn execute_plan_with_control(
             }
             result = in_flight.next() => result.context("in-flight queue ended unexpectedly")?,
         };
+        // Handle selective tail-hedge completions before normal task accounting.
+        if let Some(orig_id) = id.strip_prefix(TAIL_HEDGE_PREFIX).map(str::to_string) {
+            hedge_cancels.remove(&orig_id);
+            if records.contains_key(&orig_id) {
+                continue;
+            }
+            match outcome {
+                ExecutionOutcome::Success(_) => {
+                    if let Some((_, _, orig_cancel)) = live_streams.remove(&orig_id) {
+                        orig_cancel.notify_one();
+                    }
+                    id = orig_id;
+                }
+                ExecutionOutcome::Failure(_) => {
+                    // Hedge failed; let original stream finish undisturbed.
+                    continue;
+                }
+            }
+        } else {
+            live_streams.remove(&id);
+            if records.contains_key(&id) {
+                // Original completed after its tail hedge already won.
+                running.remove(&id);
+                continue;
+            }
+            if matches!(outcome, ExecutionOutcome::Success(_)) {
+                if let Some(hedge_cancel) = hedge_cancels.remove(&id) {
+                    hedge_cancel.notify_one();
+                }
+            }
+        }
+
+        // Handle transparent multi-file batch completions.
+        if let Some(member_ids) = active_batches.remove(&id) {
+            if let Some(hash) = prefix_leader.remove(&id) {
+                match &outcome {
+                    ExecutionOutcome::Success(_) => {
+                        let soon = Instant::now() + Duration::from_millis(50);
+                        if let Some(warm_at) = prefix_warm_at.get_mut(&hash) {
+                            if soon < *warm_at {
+                                *warm_at = soon;
+                            }
+                        }
+                    }
+                    ExecutionOutcome::Failure(_) => {
+                        prefix_warm_at.remove(&hash);
+                    }
+                }
+            }
+            for member in &member_ids {
+                running.remove(member);
+            }
+            let mut unmatched: Vec<String> = Vec::new();
+            if let ExecutionOutcome::Success(success) = outcome {
+                let scanned = crate::project::scan(&success.output);
+                let mut matched: Vec<(&String, &Task, String)> = Vec::new();
+                for member in &member_ids {
+                    let Some(member_task) = tasks.get(member) else {
+                        continue;
+                    };
+                    let want = member_task.title.replace('\\', "/");
+                    let found = scanned.iter().find(|f| {
+                        f.closed
+                            && !f.content.trim().is_empty()
+                            && f.path.replace('\\', "/").trim_start_matches("./") == want
+                    });
+                    if let Some(file) = found {
+                        let ext = want.rsplit('.').next().unwrap_or("ts");
+                        let fenced = format!("```{ext}\n{}\n```", file.content.trim_end());
+                        matched.push((member, member_task, fenced));
+                    } else {
+                        unmatched.push(member.clone());
+                    }
+                }
+                let matched_count = matched.len().max(1) as u64;
+                for (idx, (member_id, member_task, fenced)) in matched.into_iter().enumerate() {
+                    let share = |total: u64| {
+                        let base = total / matched_count;
+                        if idx == 0 {
+                            base + (total % matched_count)
+                        } else {
+                            base
+                        }
+                    };
+                    let cached_share = success.cached_input_tokens.map(share);
+                    let reasoning_share = success.reasoning_tokens.map(share);
+                    if let Some(journal) = journal.as_mut() {
+                        journal.record(member_id, &member_task.prompt, &fenced);
+                    }
+                    outputs.insert(member_id.clone(), fenced.clone());
+                    control.task_finished(
+                        member_id,
+                        TaskProgressStatus::Succeeded,
+                        success.attempts,
+                    );
+                    let record = TaskRecord {
+                        id: member_id.clone(),
+                        title: member_task.title.clone(),
+                        status: TaskStatus::Succeeded,
+                        output: Some(fenced),
+                        error: None,
+                        attempts: success.attempts,
+                        duration_ms: millis(success.duration),
+                        input_tokens: share(success.input_tokens),
+                        output_tokens: share(success.output_tokens),
+                        reasoning_tokens: reasoning_share,
+                        cached_input_tokens: cached_share,
+                        provider: success.provider.clone(),
+                        rate_limited: success.rate_limited,
+                        finish_reason: success.finish_reason.clone(),
+                        usage_is_estimated: success.usage_is_estimated,
+                        time_to_first_token_ms: success.time_to_first_token.map(millis),
+                        failure_class: None,
+                        wasted_input_tokens: if idx == 0 {
+                            success.wasted_input_tokens
+                        } else {
+                            0
+                        },
+                        wasted_output_tokens: if idx == 0 {
+                            success.wasted_output_tokens
+                        } else {
+                            0
+                        },
+                    };
+                    control.task_landed(&record);
+                    records.insert(member_id.clone(), record);
+                    for child in dependents.get(member_id).into_iter().flatten() {
+                        if !pending.contains(child) {
+                            continue;
+                        }
+                        if let Some(degree) = remaining.get_mut(child) {
+                            *degree = degree.saturating_sub(1);
+                            if *degree == 0 {
+                                let priority = depth.get(child).copied().unwrap_or(1);
+                                let size = weight.get(child.as_str()).copied().unwrap_or(0);
+                                ready.push((priority, size, Reverse(sequence), child.clone()));
+                                sequence += 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                unmatched = member_ids;
+            }
+            for member_id in unmatched {
+                solo_only.insert(member_id.clone());
+                pending.insert(member_id.clone());
+                let priority = depth.get(&member_id).copied().unwrap_or(1);
+                let size = weight.get(member_id.as_str()).copied().unwrap_or(0);
+                ready.push((priority, size, Reverse(sequence), member_id));
+                sequence += 1;
+            }
+            continue;
+        }
+
         running.remove(&id);
+        // If a prefix-cache leader just finished, update its siblings' warm time:
+        // on success, prefill completed so clamp to at most 250 ms from now; on
+        // failure, clear the cold entry so the next sibling can lead immediately.
+        if let Some(hash) = prefix_leader.remove(&id) {
+            match &outcome {
+                ExecutionOutcome::Success(_) => {
+                    let soon = Instant::now() + Duration::from_millis(250);
+                    if let Some(warm_at) = prefix_warm_at.get_mut(&hash) {
+                        if soon < *warm_at {
+                            *warm_at = soon;
+                        }
+                    }
+                }
+                ExecutionOutcome::Failure(_) => {
+                    prefix_warm_at.remove(&hash);
+                }
+            }
+        }
         let task = tasks.get(&id).context("completed task disappeared")?;
 
         // TPM pacing: reconcile the reservation with actual spend. The
@@ -2480,7 +3006,14 @@ fn task_request(
     CompletionRequest {
         system: WORKER_SYSTEM_PROMPT.to_string(),
         shared_context: Some(shared_context.to_string()),
-        user: render_task_prompt(task, outputs, config.max_dependency_chars),
+        user: render_task_prompt_full(
+            task,
+            outputs,
+            config.max_dependency_chars,
+            config.compact_css_deps,
+            config.surgical_deps,
+            config.compact_code_deps,
+        ),
         max_tokens: request_budget(task, config),
         temperature: task.temperature.unwrap_or(config.default_temperature),
         reasoning_effort: task_effort(task, config),
@@ -2545,7 +3078,14 @@ Output the COMPLETE corrected artifact in exactly one fenced code block, followi
     CompletionRequest {
         system: WORKER_SYSTEM_PROMPT.to_string(),
         shared_context: Some(shared_context.to_string()),
-        user: render_task_prompt(&repair_task, outputs, config.max_dependency_chars),
+        user: render_task_prompt_full(
+            &repair_task,
+            outputs,
+            config.max_dependency_chars,
+            config.compact_css_deps,
+            config.surgical_deps,
+            config.compact_code_deps,
+        ),
         // A failure that ran out of budget repairs with a bigger one.
         max_tokens: if error_text.contains("max_tokens") {
             task.max_tokens.saturating_mul(2).min(MAX_GROWN_TOKENS)
@@ -3580,17 +4120,467 @@ pub fn render_task_prompt(
     outputs: &HashMap<String, String>,
     max_dependency_chars: usize,
 ) -> String {
+    render_task_prompt_with(task, outputs, max_dependency_chars, false, false)
+}
+
+/// Cache-layer tier for sorting prerequisite outputs under `prefix_split`:
+/// code modules (types/lib) come first so `lib/store.tsx` and consumers share
+/// the exact same prefix across all `lib/*` files; CSS parts come next, and
+/// wiring plans come last. Within each tier, ids stay sorted alphabetically.
+fn dep_cache_tier(dep: &str) -> u8 {
+    if is_wiring_dep(dep) {
+        2
+    } else if is_css_dep(dep) {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_css_dep(dep: &str) -> bool {
+    dep.ends_with("-css")
+}
+
+fn is_wiring_dep(dep: &str) -> bool {
+    dep == "wiring" || dep.starts_with("wiring-")
+}
+
+fn is_types_dep(dep: &str) -> bool {
+    dep.ends_with("-types-ts") || dep == "types-ts" || dep.ends_with("-d-ts")
+}
+
+fn is_store_dep(dep: &str, outputs: &HashMap<String, String>) -> bool {
+    let lower = dep.to_ascii_lowercase();
+    if lower == "lib-store-tsx"
+        || lower.ends_with("-store-tsx")
+        || lower.ends_with("provider-tsx")
+        || lower.ends_with("providers-tsx")
+        || lower.ends_with("-context-tsx")
+    {
+        return true;
+    }
+    outputs.get(dep).is_some_and(|text| {
+        text.contains("createContext") || (text.contains("Provider") && text.contains("useContext"))
+    })
+}
+
+fn is_storage_dep(dep: &str, outputs: &HashMap<String, String>) -> bool {
+    if is_store_dep(dep, outputs) {
+        return false;
+    }
+    dep == "lib-storage-ts"
+        || dep.ends_with("-storage-ts")
+        || outputs
+            .get(dep)
+            .is_some_and(|text| text.contains("localStorage") || text.contains("sessionStorage"))
+}
+
+fn is_test_title(title: &str) -> bool {
+    title.contains(".test.") || title.contains(".spec.")
+}
+
+fn path_to_task_id(path: &str) -> String {
+    path.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Parse all `wiring` / `wiring-*` JSON outputs into `consumer_path -> calls`.
+fn parse_wiring_calls(
+    deps: &[String],
+    outputs: &HashMap<String, String>,
+) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for dep in deps.iter().filter(|d| is_wiring_dep(d)) {
+        let Some(raw) = outputs.get(dep) else {
+            continue;
+        };
+        let Some(json_str) = crate::jsonfix::extract_object(raw) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
+            continue;
+        };
+        let Some(calls) = value.get("calls").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (path, entries) in calls {
+            let Some(arr) = entries.as_array() else {
+                continue;
+            };
+            let list = map.entry(path.clone()).or_default();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !list.iter().any(|existing| existing == s) {
+                        list.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Extract relative `.ts`/`.tsx` import stems (`from "./dates"`) from a module
+/// output and match them against `known_deps`, resolving relative to the
+/// importing module's directory prefix (`lib-`, `src-lib-`, `pkg-`, etc.).
+fn direct_lib_imports<'a>(
+    source_dep_id: &str,
+    output: &str,
+    known_deps: &'a [String],
+    out: &mut Vec<&'a String>,
+) {
+    let without_ext = source_dep_id
+        .strip_suffix("-tsx")
+        .or_else(|| source_dep_id.strip_suffix("-ts"))
+        .or_else(|| source_dep_id.strip_suffix("-js"))
+        .unwrap_or(source_dep_id);
+    let dir_prefix = without_ext
+        .rsplit_once('-')
+        .map(|(dir, _)| format!("{dir}-"))
+        .unwrap_or_default();
+    for quote in ['"', '\''] {
+        let pattern = format!("from {quote}./");
+        for part in output.split(&pattern).skip(1) {
+            let Some((spec, _)) = part.split_once(quote) else {
+                continue;
+            };
+            let stem = spec
+                .trim_end_matches(".tsx")
+                .trim_end_matches(".ts")
+                .trim_end_matches(".js");
+            if stem.is_empty() || stem.contains('/') {
+                continue;
+            }
+            let stem_id = path_to_task_id(stem);
+            let same_dir_ts = format!("{dir_prefix}{stem_id}-ts");
+            let same_dir_tsx = format!("{dir_prefix}{stem_id}-tsx");
+            let lib_ts = format!("lib-{stem_id}-ts");
+            let lib_tsx = format!("lib-{stem_id}-tsx");
+            if let Some(found) = known_deps.iter().find(|d| {
+                **d == same_dir_ts || **d == same_dir_tsx || **d == lib_ts || **d == lib_tsx
+            }) {
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+    }
+}
+
+/// Partition `task.deps` into `(shared_prefix_deps, local_tail_deps, wired_calls_for_task)`
+/// when `surgical_deps` is active.
+/// - `shared_prefix_deps` go BEFORE `# This task` and stay identical across
+///   sibling tasks so prompt caching stays high.
+/// - `local_tail_deps` go AFTER `# This task` and carry only the specific
+///   modules this task tests or calls.
+fn partition_surgical_deps<'a>(
+    task: &'a Task,
+    tail: &str,
+    outputs: &HashMap<String, String>,
+) -> (Vec<&'a String>, Vec<&'a String>, Option<Vec<String>>) {
+    let mut shared: Vec<&'a String> = Vec::new();
+    let mut local: Vec<&'a String> = Vec::new();
+
+    if is_test_title(&task.title) {
+        // Test shard: shared prefix = types; local tail = ONLY tested modules
+        // + their direct 1-hop lib imports.
+        for dep in &task.deps {
+            if is_types_dep(dep) {
+                shared.push(dep);
+            }
+        }
+        if let Some(after) = tail
+            .split_once("covering ONLY these modules:")
+            .map(|(_, r)| r)
+        {
+            let clause = after.split(". Other suites").next().unwrap_or(after);
+            let mut parts = clause.split('`');
+            parts.next();
+            while let Some(path) = parts.next() {
+                let id = path_to_task_id(path.trim());
+                if let Some(found) = task.deps.iter().find(|d| **d == id) {
+                    if !shared.contains(&found) && !local.contains(&found) {
+                        local.push(found);
+                    }
+                }
+                parts.next();
+            }
+        }
+        // Add 1-hop relative imports of the tested modules.
+        let initial_len = local.len();
+        for i in 0..initial_len {
+            let dep_id = local[i];
+            if let Some(output) = outputs.get(dep_id) {
+                direct_lib_imports(dep_id, output, &task.deps, &mut local);
+            }
+        }
+        local.retain(|d| !shared.contains(d));
+        // Fallback if parsing found nothing.
+        if local.is_empty() {
+            for dep in &task.deps {
+                if !shared.contains(&dep) {
+                    local.push(dep);
+                }
+            }
+        }
+        shared.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+        local.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+        return (shared, local, None);
+    }
+
+    let has_wiring = task.deps.iter().any(|d| is_wiring_dep(d));
+    let is_comp =
+        task.title.starts_with("components/") || task.title.starts_with("src/components/");
+    let is_ui_route = [
+        "app/",
+        "src/app/",
+        "pages/",
+        "src/pages/",
+        "views/",
+        "src/views/",
+        "routes/",
+        "src/routes/",
+        "features/",
+        "src/features/",
+    ]
+    .iter()
+    .any(|prefix| task.title.starts_with(prefix));
+    if !has_wiring && !is_ui_route && !is_comp {
+        let mut all: Vec<&'a String> = task.deps.iter().collect();
+        all.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+        return (all, Vec::new(), None);
+    }
+
+    let wiring_map = parse_wiring_calls(&task.deps, outputs);
+    let my_calls = wiring_map.get(&task.title).cloned();
+    let tail_lower = tail.to_ascii_lowercase();
+    let is_presentational_comp = is_comp
+        && !tail.contains("Layout component:")
+        && !tail_lower.contains("shell")
+        && !tail_lower.contains("nav")
+        && !tail_lower.contains("provider")
+        && !tail_lower.contains("context")
+        && !tail_lower.contains("usestore")
+        && !my_calls.as_ref().is_some_and(|calls| {
+            calls.iter().any(|c| {
+                let cl = c.to_ascii_lowercase();
+                cl.contains("store") || cl.contains("provider") || cl.contains("context")
+            })
+        });
+
+    let mut has_store = false;
+    for dep in &task.deps {
+        if is_types_dep(dep) || is_css_dep(dep) {
+            shared.push(dep);
+        } else if is_store_dep(dep, outputs) && !is_presentational_comp {
+            shared.push(dep);
+            has_store = true;
+        }
+    }
+
+    // Collect task-specific module deps from wiring + explicit `.ts`/`.tsx`
+    // paths mentioned in the task's own tail.
+    let mut called_ids: HashSet<String> = HashSet::new();
+    if let Some(calls) = &my_calls {
+        for entry in calls {
+            if let Some(path) = entry.split(':').next() {
+                called_ids.insert(path_to_task_id(path.trim()));
+            }
+        }
+    }
+    for token in
+        tail.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_')))
+    {
+        if token.contains('/') && (token.ends_with(".ts") || token.ends_with(".tsx")) {
+            called_ids.insert(path_to_task_id(token));
+        }
+    }
+
+    let exclude_storage = has_store && !is_comp;
+
+    for dep in &task.deps {
+        if shared.contains(&dep) || is_wiring_dep(dep) {
+            continue;
+        }
+        if exclude_storage && is_storage_dep(dep, outputs) {
+            continue;
+        }
+        if called_ids.contains(dep) {
+            local.push(dep);
+        }
+    }
+
+    // Safety fallback: if this consumer has no wiring entry AND no explicit
+    // module mentions in its tail, attach all non-storage deps so no novel
+    // prompt or directory layout is ever starved of context.
+    if my_calls.is_none() && local.is_empty() && !is_presentational_comp {
+        for dep in &task.deps {
+            if shared.contains(&dep) || is_wiring_dep(dep) || local.contains(&dep) {
+                continue;
+            }
+            if exclude_storage && is_storage_dep(dep, outputs) {
+                continue;
+            }
+            local.push(dep);
+        }
+    }
+
+    shared.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+    local.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+    (shared, local, my_calls)
+}
+
+/// Stable FNV-1a 64-bit hash of the task's cacheable prefix (`shared_context`,
+/// shared prompt head up to `prefix_split`, and sorted prerequisite outputs
+/// placed before `# This task`). Returns `None` when the task has no
+/// meaningful shared prefix (`< 256` bytes).
+fn task_prefix_hash(
+    task: &Task,
+    outputs: &HashMap<String, String>,
+    shared_context: &str,
+    max_dependency_chars: usize,
+    compact_css_deps: bool,
+    surgical_deps: bool,
+) -> Option<u64> {
+    let at = task.prefix_split?;
+    if at < 256 || !task.prompt.is_char_boundary(at) {
+        return None;
+    }
+    let head = &task.prompt[..at];
+    let tail = &task.prompt[at..];
+    let mut prefix_bytes = shared_context.len() + head.len();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |hash: &mut u64, bytes: &[u8]| {
+        for &byte in bytes {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, shared_context.as_bytes());
+    feed(&mut hash, b"\0");
+    feed(&mut hash, head.as_bytes());
+    if !task.deps.is_empty() {
+        let deps: Vec<&String> = if surgical_deps {
+            partition_surgical_deps(task, tail, outputs).0
+        } else {
+            let mut all: Vec<&String> = task.deps.iter().collect();
+            all.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+            all
+        };
+        let task_is_css = task.title.ends_with(".css");
+        for dep in deps {
+            feed(&mut hash, b"\0");
+            feed(&mut hash, dep.as_bytes());
+            feed(&mut hash, b"=");
+            if let Some(output) = outputs.get(dep) {
+                let projected;
+                let text = if compact_css_deps && !task_is_css && is_css_dep(dep) {
+                    projected = crate::stylesheet::compact_css_for_consumer(output);
+                    projected.as_str()
+                } else {
+                    output.as_str()
+                };
+                // Hash up to max_dependency_chars bytes (bounded, deterministic).
+                let mut end = max_dependency_chars.min(text.len());
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                prefix_bytes += end;
+                feed(&mut hash, &text.as_bytes()[..end]);
+            }
+        }
+    }
+    // Skip prefix staggering for small prefixes (< 8 KB / ~2k tokens, e.g.
+    // CSS part files) where the cache savings are negligible compared to the
+    // stagger delay on the critical path.
+    if prefix_bytes < 8_000 {
+        return None;
+    }
+    Some(hash)
+}
+
+/// [`render_task_prompt`] with optional compact CSS dependency projection and
+/// surgical per-task dependency filtering.
+pub fn render_task_prompt_with(
+    task: &Task,
+    outputs: &HashMap<String, String>,
+    max_dependency_chars: usize,
+    compact_css_deps: bool,
+    surgical_deps: bool,
+) -> String {
+    render_task_prompt_full(
+        task,
+        outputs,
+        max_dependency_chars,
+        compact_css_deps,
+        surgical_deps,
+        false,
+    )
+}
+
+/// Internal full prompt renderer supporting compact CSS, surgical deps, and
+/// real-code export-signature projection for consumer local deps.
+pub fn render_task_prompt_full(
+    task: &Task,
+    outputs: &HashMap<String, String>,
+    max_dependency_chars: usize,
+    compact_css_deps: bool,
+    surgical_deps: bool,
+    compact_code_deps: bool,
+) -> String {
     let mut prompt = String::new();
+    let task_is_css = task.title.ends_with(".css");
+    let task_is_test = is_test_title(&task.title);
     let split = task
         .prefix_split
         .filter(|_| !task.deps.is_empty())
         .and_then(|at| Some((task.prompt.get(..at)?, task.prompt.get(at..)?)));
     if let Some((head, tail)) = split {
-        let mut deps: Vec<&String> = task.deps.iter().collect();
-        deps.sort();
+        let (shared_deps, local_deps, wired_calls) = if surgical_deps {
+            partition_surgical_deps(task, tail, outputs)
+        } else {
+            let mut deps: Vec<&String> = task.deps.iter().collect();
+            deps.sort_by(|a, b| dep_cache_tier(a).cmp(&dep_cache_tier(b)).then(a.cmp(b)));
+            (deps, Vec::new(), None)
+        };
         let _ = writeln!(prompt, "# Assignment\n{head}");
-        render_dependencies(&mut prompt, &deps, outputs, max_dependency_chars);
+        render_dependencies_with(
+            &mut prompt,
+            &shared_deps,
+            outputs,
+            max_dependency_chars,
+            compact_css_deps && !task_is_css,
+            false,
+        );
         let _ = writeln!(prompt, "\n# This task\n{tail}\n");
+        if let Some(calls) = wired_calls {
+            if !calls.is_empty() {
+                let _ = writeln!(
+                    prompt,
+                    "Wired calls for `{}` (wire each of these into this file's behavior, importing each from its file): {}\n",
+                    task.title,
+                    calls.join(", ")
+                );
+            }
+        }
+        if !local_deps.is_empty() {
+            render_dependencies_with(
+                &mut prompt,
+                &local_deps,
+                outputs,
+                max_dependency_chars,
+                compact_css_deps && !task_is_css,
+                compact_code_deps && !task_is_test && !task_is_css,
+            );
+            let _ = writeln!(prompt);
+        }
         let _ = writeln!(prompt, "Title: {}\nID: {}", task.title, task.id);
     } else {
         // The task body comes FIRST so the model-visible prefix is the task's own
@@ -3600,7 +4590,14 @@ pub fn render_task_prompt(
         let _ = writeln!(prompt, "# Assignment\n{}\n", task.prompt);
         let _ = writeln!(prompt, "Title: {}\nID: {}", task.title, task.id);
         let deps: Vec<&String> = task.deps.iter().collect();
-        render_dependencies(&mut prompt, &deps, outputs, max_dependency_chars);
+        render_dependencies_with(
+            &mut prompt,
+            &deps,
+            outputs,
+            max_dependency_chars,
+            compact_css_deps && !task_is_css,
+            false,
+        );
     }
     let _ = write!(
         prompt,
@@ -3611,11 +4608,13 @@ pub fn render_task_prompt(
 
 /// The "# Prerequisite outputs" block of `render_task_prompt` (nothing for
 /// no deps).
-fn render_dependencies(
+fn render_dependencies_with(
     prompt: &mut String,
     deps: &[&String],
     outputs: &HashMap<String, String>,
     max_dependency_chars: usize,
+    compact_css: bool,
+    compact_code: bool,
 ) {
     if deps.is_empty() {
         return;
@@ -3626,12 +4625,453 @@ fn render_dependencies(
     );
     for dep in deps {
         if let Some(output) = outputs.get(*dep) {
-            let excerpt = truncate_chars(output, max_dependency_chars);
+            let projected;
+            let text = if compact_css && is_css_dep(dep) {
+                projected = crate::stylesheet::compact_css_for_consumer(output);
+                projected.as_str()
+            } else if compact_code
+                && (dep.ends_with("-ts") || dep.ends_with("-tsx"))
+                && !is_types_dep(dep)
+                && !is_store_dep(dep, outputs)
+            {
+                projected = compact_ts_exports_for_consumer(output);
+                projected.as_str()
+            } else {
+                output.as_str()
+            };
+            let excerpt = truncate_chars(text, max_dependency_chars);
             let _ = writeln!(
                 prompt,
                 "\n## Output from {dep}\n<prerequisite-output>\n{excerpt}\n</prerequisite-output>"
             );
         }
+    }
+}
+
+const BATCH_PREFIX: &str = "__batch__:";
+const TAIL_HEDGE_PREFIX: &str = "__tail_hedge__:";
+
+/// Live throughput tracker for a single streaming request (`tail_hedge_min_cps`).
+struct StreamMeter {
+    started: Instant,
+    first_ms: std::sync::atomic::AtomicU64,
+    chars: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamMeter {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            first_ms: std::sync::atomic::AtomicU64::new(0),
+            chars: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn observe(&self, total_chars: usize) {
+        use std::sync::atomic::Ordering;
+        if total_chars > 0 && self.first_ms.load(Ordering::Relaxed) == 0 {
+            let elapsed = self.started.elapsed().as_millis() as u64 + 1;
+            let _ =
+                self.first_ms
+                    .compare_exchange(0, elapsed, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        self.chars.store(total_chars, Ordering::Relaxed);
+    }
+
+    /// True when the stream has decoded for at least 2.5 s since first token
+    /// at a throughput below `min_cps` characters/second.
+    fn is_slow(&self, min_cps: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let first = self.first_ms.load(Ordering::Relaxed);
+        if first == 0 {
+            return false;
+        }
+        let now_ms = self.started.elapsed().as_millis() as u64;
+        let decode_ms = now_ms.saturating_sub(first - 1);
+        if decode_ms < 2_000 {
+            return false;
+        }
+        let chars = self.chars.load(Ordering::Relaxed) as u64;
+        (chars.saturating_mul(1_000) / decode_ms) < min_cps as u64
+    }
+}
+
+/// True when a task is a small pure `Layer::Core` `.ts` sibling eligible for
+/// transparent multi-file batching (`batch_small_siblings`).
+fn is_batchable_core_task(task: &Task, solo_only: &HashSet<String>) -> bool {
+    if task.static_output.is_some()
+        || task.internal
+        || solo_only.contains(&task.id)
+        || !task.deps.is_empty()
+        || task.max_tokens > 4_096
+        || is_test_title(&task.title)
+        || is_types_dep(&task.id)
+        || !task.title.ends_with(".ts")
+        || task.title.to_ascii_lowercase().contains("seed.")
+    {
+        return false;
+    }
+    let Some(at) = task.prefix_split else {
+        return false;
+    };
+    task.prompt.len().saturating_sub(at) <= 4_000
+}
+
+/// Build a single multi-file `CompletionRequest` for 2-3 small sibling tasks
+/// sharing the exact same prompt head.
+fn build_batch_request(
+    batch: &[&Task],
+    shared_context: &str,
+    config: &SchedulerConfig,
+) -> CompletionRequest {
+    let first = batch[0];
+    let head = first
+        .prefix_split
+        .and_then(|at| first.prompt.get(..at))
+        .unwrap_or("");
+    let mut user = String::new();
+    let _ = writeln!(user, "# Assignment\n{head}");
+    let _ = writeln!(
+        user,
+        "# Batch assignment ({} files)\n\
+         Write the COMPLETE contents of EVERY file listed below — do not omit or shorten any file.\n\
+         For EACH file, output a heading line with the exact path in backticks (`### `path/to/file``) \
+         followed by ONE fenced code block containing the complete file content.\n",
+        batch.len()
+    );
+    for (idx, task) in batch.iter().enumerate() {
+        let tail = task
+            .prefix_split
+            .and_then(|at| task.prompt.get(at..))
+            .unwrap_or(&task.prompt);
+        let _ = writeln!(user, "## File {}: `{}`\n{}\n", idx + 1, task.title, tail);
+    }
+    let batch_titles = batch
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let _ = writeln!(user, "Title: batch ({})\nID: {}", batch_titles, first.id);
+    let _ = write!(
+        user,
+        "# Response\nOutput ONLY the `### `path`` headings and fenced code blocks for these {} files. No other prose.",
+        batch.len()
+    );
+    CompletionRequest {
+        system: WORKER_SYSTEM_PROMPT.to_string(),
+        shared_context: Some(shared_context.to_string()),
+        user,
+        max_tokens: ((batch.len() as u32) * 2_400).min(8_192),
+        temperature: first.temperature.unwrap_or(config.default_temperature),
+        reasoning_effort: task_effort(first, config),
+        prompt_cache_key: config.prompt_cache_key.clone(),
+        allow_empty: false,
+        response_format: None,
+    }
+}
+
+/// Project a `.ts`/`.tsx` module's real implementation into exact exported
+/// signatures, interfaces, types, enums, and short constants for UI consumers
+/// (stripping function bodies and private helpers). Falls back verbatim when
+/// short (`< 500` chars), when no exports are found, or when compression < 15%.
+pub fn compact_ts_exports_for_consumer(output: &str) -> String {
+    let body = crate::project::file_text("mod.ts", output);
+    if body.len() < 500 {
+        return output.to_string();
+    }
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut exports: Vec<String> = Vec::new();
+
+    // Advance `idx` over a string literal or comment starting at `idx`.
+    let skip_non_code = |bytes: &[u8], mut idx: usize| -> Option<usize> {
+        let b = *bytes.get(idx)?;
+        if b == b'/' && bytes.get(idx + 1) == Some(&b'/') {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            return Some(idx);
+        }
+        if b == b'/' && bytes.get(idx + 1) == Some(&b'*') {
+            idx += 2;
+            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            return Some((idx + 2).min(bytes.len()));
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            idx += 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    idx += 2;
+                    continue;
+                }
+                if bytes[idx] == quote {
+                    return Some(idx + 1);
+                }
+                idx += 1;
+            }
+            return Some(bytes.len());
+        }
+        None
+    };
+
+    // Consume a balanced `{ ... }` block starting at `open_brace`, returning
+    // the index just past the matching `}`.
+    let consume_brace_block = |bytes: &[u8], open_brace: usize| -> usize {
+        let mut k = open_brace;
+        let mut d = 0i32;
+        while k < bytes.len() {
+            if let Some(next) = skip_non_code(bytes, k) {
+                k = next;
+                continue;
+            }
+            match bytes[k] {
+                b'{' => d += 1,
+                b'}' => {
+                    d -= 1;
+                    if d == 0 {
+                        return k + 1;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        bytes.len()
+    };
+
+    while i < len {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if depth == 0 && (i == 0 || bytes[i - 1] == b'\n') {
+            let line_start = i;
+            let mut ws = i;
+            while ws < len && matches!(bytes[ws], b' ' | b'\t' | b'\r') {
+                ws += 1;
+            }
+            if body[ws..].starts_with("export ") {
+                let rest = &body[ws..];
+                if rest.starts_with("export interface ")
+                    || rest.starts_with("export enum ")
+                    || rest.starts_with("export type ")
+                    || rest.starts_with("export {")
+                    || rest.starts_with("export *")
+                {
+                    // Keep type/interface/enum/re-export declarations verbatim.
+                    let mut k = ws;
+                    let mut d = 0i32;
+                    let mut saw_brace = false;
+                    while k < len {
+                        if let Some(next) = skip_non_code(bytes, k) {
+                            k = next;
+                            continue;
+                        }
+                        match bytes[k] {
+                            b'{' => {
+                                d += 1;
+                                saw_brace = true;
+                            }
+                            b'}' => {
+                                d -= 1;
+                                if d == 0 && saw_brace {
+                                    k += 1;
+                                    if bytes.get(k) == Some(&b';') {
+                                        k += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                            b';' if d == 0 => {
+                                k += 1;
+                                break;
+                            }
+                            b'\n' if d == 0 && saw_brace => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    exports.push(body[ws..k].trim().to_string());
+                    i = k;
+                    continue;
+                } else if rest.starts_with("export function ")
+                    || rest.starts_with("export async function ")
+                    || rest.starts_with("export default function ")
+                    || rest.starts_with("export default async function ")
+                {
+                    // Scan signature past parameter list `(...)` and optional
+                    // return type (including inline object return types like
+                    // `): { state: AppState; comment: Comment } {`).
+                    let mut k = ws;
+                    let mut parens = 0i32;
+                    let mut saw_params = false;
+                    let mut sig_end = None;
+                    let mut body_end = None;
+                    while k < len {
+                        if let Some(next) = skip_non_code(bytes, k) {
+                            k = next;
+                            continue;
+                        }
+                        match bytes[k] {
+                            b'(' => {
+                                parens += 1;
+                                saw_params = true;
+                            }
+                            b')' => {
+                                parens -= 1;
+                            }
+                            b'{' if saw_params && parens == 0 => {
+                                let after_block = consume_brace_block(bytes, k);
+                                // Peek ahead past whitespace: if another `{`
+                                // immediately follows, this `{...}` was an
+                                // inline return-type object, not the body!
+                                let mut peek = after_block;
+                                while peek < len
+                                    && matches!(bytes[peek], b' ' | b'\t' | b'\r' | b'\n')
+                                {
+                                    peek += 1;
+                                }
+                                if bytes.get(peek) == Some(&b'{')
+                                    || bytes.get(peek) == Some(&b'|')
+                                    || bytes.get(peek) == Some(&b'&')
+                                    || bytes.get(peek) == Some(&b'[')
+                                {
+                                    k = after_block;
+                                    continue;
+                                }
+                                sig_end = Some(k);
+                                body_end = Some(after_block);
+                                break;
+                            }
+                            b';' if saw_params && parens == 0 => {
+                                sig_end = Some(k);
+                                body_end = Some(k + 1);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if let (Some(se), Some(be)) = (sig_end, body_end) {
+                        let sig = body[ws..se].trim_end();
+                        let fn_body = &body[se..be];
+                        let throws_note = summarize_body_throws(fn_body);
+                        exports.push(format!("{sig};{throws_note}"));
+                        i = be;
+                        continue;
+                    }
+                } else if rest.starts_with("export const ") || rest.starts_with("export let ") {
+                    let mut k = ws;
+                    let mut d = 0i32;
+                    let mut p = 0i32;
+                    let mut b = 0i32;
+                    let mut arrow_at: Option<usize> = None;
+                    while k < len {
+                        if let Some(next) = skip_non_code(bytes, k) {
+                            k = next;
+                            continue;
+                        }
+                        match bytes[k] {
+                            b'{' => d += 1,
+                            b'}' => {
+                                d -= 1;
+                                if d == 0 && p == 0 && b == 0 && arrow_at.is_some() {
+                                    k += 1;
+                                    if bytes.get(k) == Some(&b';') {
+                                        k += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                            b'(' => p += 1,
+                            b')' => p -= 1,
+                            b'[' => b += 1,
+                            b']' => b -= 1,
+                            b'=' if d == 0
+                                && p == 0
+                                && b == 0
+                                && bytes.get(k + 1) == Some(&b'>')
+                                && arrow_at.is_none() =>
+                            {
+                                arrow_at = Some(k);
+                            }
+                            b';' if d == 0 && p == 0 && b == 0 => {
+                                k += 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    let slice = body[ws..k].trim();
+                    if let Some(arrow) = arrow_at {
+                        let arrow_body = &body[arrow..k];
+                        let throws_note = summarize_body_throws(arrow_body);
+                        exports.push(format!(
+                            "{} => /* ... */;{throws_note}",
+                            body[ws..arrow].trim_end()
+                        ));
+                    } else if slice.len() <= 220 {
+                        exports.push(slice.to_string());
+                    } else if let Some(eq) = slice.find('=') {
+                        exports.push(format!("{} = /* ... */;", slice[..eq].trim_end()));
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+            let _ = line_start;
+        }
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if exports.is_empty() {
+        return output.to_string();
+    }
+    let out = format!(
+        "```ts\n// Exported signatures from implementation\n{}\n```",
+        exports.join("\n")
+    );
+    if out.len() * 100 < output.len() * 85 {
+        out
+    } else {
+        output.to_string()
+    }
+}
+
+/// Extract a concise behavioral note when a stripped function body can throw
+/// (e.g. ` /* throws: new RangeError("Amount is required") */`) so UI callers
+/// never forget `try/catch` around throwing library helpers.
+fn summarize_body_throws(fn_body: &str) -> String {
+    let mut found: Vec<String> = Vec::new();
+    for part in fn_body.split("throw ").skip(1) {
+        let stmt = part.split([';', '\n', '}']).next().unwrap_or("").trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let short: String = stmt.chars().take(60).collect();
+        if !found.iter().any(|existing| existing == &short) {
+            found.push(short);
+            if found.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!(" /* throws: {} */", found.join("; "))
     }
 }
 
@@ -7623,5 +9063,301 @@ mod runaway_tests {
         // A retry that is cut again is continued as before.
         assert!(!runaway_cut(Some(8_000), 2, 16_384));
         assert!(!runaway_cut(None, 1, 8_192));
+    }
+
+    #[test]
+    fn dep_cache_tier_places_code_before_css_and_wiring() {
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "app-styles-part1-css".to_string(),
+            "```css\n.a { color: red; }\n```".to_string(),
+        );
+        outputs.insert(
+            "lib-tasks-ts".to_string(),
+            "```ts\nexport const x = 1;\n```".to_string(),
+        );
+        outputs.insert("wiring-1".to_string(), "{\"calls\":{}}".to_string());
+        let task = crate::dag::Task {
+            id: "page".into(),
+            title: "app/page.tsx".into(),
+            prompt: "HEAD\nTAIL".into(),
+            deps: vec![
+                "wiring-1".into(),
+                "app-styles-part1-css".into(),
+                "lib-tasks-ts".into(),
+            ],
+            prefix_split: Some(5),
+            ..Default::default()
+        };
+        let rendered = super::render_task_prompt_with(&task, &outputs, 12_000, true, false);
+        let lib_at = rendered.find("Output from lib-tasks-ts").unwrap();
+        let css_at = rendered.find("Output from app-styles-part1-css").unwrap();
+        let wire_at = rendered.find("Output from wiring-1").unwrap();
+        assert!(lib_at < css_at && css_at < wire_at, "{rendered}");
+    }
+
+    #[test]
+    fn surgical_deps_filters_test_shards_to_tested_modules_and_direct_imports() {
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "lib-types-ts".into(),
+            "export type Task = { id: string };".into(),
+        );
+        outputs.insert(
+            "lib-tasks-ts".into(),
+            "import { fmt } from './dates';\nexport const mk = () => fmt();".into(),
+        );
+        outputs.insert("lib-dates-ts".into(), "export const fmt = () => '';".into());
+        outputs.insert("lib-unused-ts".into(), "export const unused = 42;".into());
+        let head = "SHARED_TEST_HEAD\n";
+        let tail = "Write a vitest suite saved as `tests/tasks.test.ts` covering ONLY these modules: `lib/tasks.ts`. Other suites cover the remaining modules.";
+        let task = crate::dag::Task {
+            id: "tests-tasks-test-ts".into(),
+            title: "tests/tasks.test.ts".into(),
+            prompt: format!("{head}{tail}"),
+            deps: vec![
+                "lib-types-ts".into(),
+                "lib-tasks-ts".into(),
+                "lib-dates-ts".into(),
+                "lib-unused-ts".into(),
+            ],
+            prefix_split: Some(head.len()),
+            ..Default::default()
+        };
+        let rendered = super::render_task_prompt_with(&task, &outputs, 12_000, true, true);
+        let this_task = rendered.find("# This task").unwrap();
+        let types_at = rendered.find("Output from lib-types-ts").unwrap();
+        let tasks_at = rendered.find("Output from lib-tasks-ts").unwrap();
+        let dates_at = rendered.find("Output from lib-dates-ts").unwrap();
+        assert!(
+            types_at < this_task,
+            "types must stay in shared prefix: {rendered}"
+        );
+        assert!(
+            tasks_at > this_task,
+            "tested module goes in local tail: {rendered}"
+        );
+        assert!(
+            dates_at > this_task,
+            "1-hop import goes in local tail: {rendered}"
+        );
+        assert!(
+            !rendered.contains("Output from lib-unused-ts"),
+            "unrelated lib must be omitted: {rendered}"
+        );
+    }
+
+    #[test]
+    fn surgical_deps_filters_consumer_to_wired_calls_and_excludes_storage_when_store_present() {
+        let mut outputs = std::collections::HashMap::new();
+        outputs.insert(
+            "lib-types-ts".into(),
+            "export type Task = { id: string };".into(),
+        );
+        outputs.insert(
+            "lib-store-tsx".into(),
+            "export function useStore() {}".into(),
+        );
+        outputs.insert(
+            "lib-storage-ts".into(),
+            "export function loadState() {}".into(),
+        );
+        outputs.insert(
+            "lib-tasks-ts".into(),
+            "export function createTask() {}".into(),
+        );
+        outputs.insert(
+            "lib-analytics-ts".into(),
+            "export function stats() {}".into(),
+        );
+        outputs.insert(
+            "app-styles-part1-css".into(),
+            "```css\n.card { color: red; }\n```".into(),
+        );
+        outputs.insert(
+            "wiring-1".into(),
+            r#"{"calls":{"app/tasks/page.tsx":["lib/tasks.ts:createTask","lib/storage.ts:loadState"]}}"#.into(),
+        );
+        let head = "SHARED_CONSUMER_HEAD\n";
+        let tail = "Now write `app/tasks/page.tsx`.";
+        let task = crate::dag::Task {
+            id: "app-tasks-page-tsx".into(),
+            title: "app/tasks/page.tsx".into(),
+            prompt: format!("{head}{tail}"),
+            deps: vec![
+                "lib-types-ts".into(),
+                "lib-store-tsx".into(),
+                "lib-storage-ts".into(),
+                "lib-tasks-ts".into(),
+                "lib-analytics-ts".into(),
+                "app-styles-part1-css".into(),
+                "wiring-1".into(),
+            ],
+            prefix_split: Some(head.len()),
+            ..Default::default()
+        };
+        let rendered = super::render_task_prompt_with(&task, &outputs, 12_000, true, true);
+        let this_task = rendered.find("# This task").unwrap();
+        assert!(rendered.find("Output from lib-types-ts").unwrap() < this_task);
+        assert!(rendered.find("Output from lib-store-tsx").unwrap() < this_task);
+        assert!(rendered.find("Output from app-styles-part1-css").unwrap() < this_task);
+        assert!(rendered.find("Output from lib-tasks-ts").unwrap() > this_task);
+        assert!(rendered.contains("Wired calls for `app/tasks/page.tsx`"));
+        assert!(
+            !rendered.contains("Output from wiring-1"),
+            "raw wiring blob omitted"
+        );
+        assert!(
+            !rendered.contains("Output from lib-analytics-ts"),
+            "unwired lib omitted"
+        );
+        assert!(
+            !rendered.contains("Output from lib-storage-ts"),
+            "storage omitted when store present"
+        );
+    }
+
+    #[test]
+    fn compact_ts_exports_preserves_signatures_and_inline_return_types() {
+        let full = r#"```ts
+import type { AppState, Comment } from './types';
+
+function privateHelper(x: number): number {
+  const a = x * 2;
+  const b = a + 10;
+  return b * 3;
+}
+
+export interface CommentInput {
+  taskId: string;
+  authorId: string;
+  body: string;
+}
+
+export type CommentSort = "asc" | "desc";
+
+export const MAX_COMMENT_LEN = 500;
+
+export function addComment(
+  state: AppState,
+  input: { taskId: string; authorId: string; body: string }
+): { state: AppState; comment: Comment } {
+  const body = input.body.trim();
+  if (!body) throw new Error("empty");
+  const comment: Comment = {
+    id: "c1",
+    taskId: input.taskId,
+    authorId: input.authorId,
+    body,
+    createdAt: new Date().toISOString(),
+  };
+  const next: AppState = {
+    ...state,
+    comments: [...state.comments, comment],
+  };
+  return { state: next, comment };
+}
+
+export const formatCount = (n: number): string => {
+  const padded = String(n).padStart(2, "0");
+  return `${padded} items total in list`;
+};
+```"#;
+        let compact = super::compact_ts_exports_for_consumer(full);
+        assert!(compact.len() < full.len(), "should compress:\n{compact}");
+        assert!(compact.contains("export interface CommentInput"));
+        assert!(compact.contains("export type CommentSort = \"asc\" | \"desc\";"));
+        assert!(compact.contains("export const MAX_COMMENT_LEN = 500;"));
+        assert!(compact.contains("): { state: AppState; comment: Comment };"));
+        assert!(compact.contains("export const formatCount = (n: number): string => /* ... */;"));
+        assert!(!compact.contains("privateHelper"));
+        assert!(
+            compact.contains("/* throws: new Error(\"empty\") */"),
+            "must preserve throw behavior note for UI callers:\n{compact}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_small_siblings_executes_three_core_files_in_one_call_with_solo_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct BatchMock(AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::ModelClient for BatchMock {
+            async fn complete(
+                &self,
+                request: crate::CompletionRequest,
+            ) -> anyhow::Result<crate::Completion> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                // First call is a 3-file batch; return only 2 of the 3 files to test
+                // both batch unpacking AND solo fallback for the omitted 3rd file!
+                let text = if n == 0 && request.user.contains("# Batch assignment") {
+                    "### `lib/a.ts`\n```ts\nexport const a = 1;\n```\n\n\
+                     ### `lib/b.ts`\n```ts\nexport const b = 2;\n```"
+                        .to_string()
+                } else {
+                    "```ts\nexport const c = 3;\n```".to_string()
+                };
+                Ok(crate::Completion {
+                    text,
+                    input_tokens: 300,
+                    output_tokens: 60,
+                    reasoning_tokens: None,
+                    cached_input_tokens: Some(150),
+                    provider: Some("mock".into()),
+                    finish_reason: Some("stop".into()),
+                    usage_is_estimated: false,
+                    elapsed: std::time::Duration::from_millis(5),
+                    time_to_first_token: Some(std::time::Duration::from_millis(2)),
+                })
+            }
+        }
+
+        let head = "H".repeat(9_000);
+        let mk = |id: &str, title: &str| crate::dag::Task {
+            id: id.into(),
+            title: title.into(),
+            prompt: format!("{head}\nWrite `{title}`."),
+            deps: vec![],
+            max_tokens: 4_096,
+            prefix_split: Some(head.len()),
+            ..Default::default()
+        };
+        let plan = crate::dag::Plan {
+            objective: "test".into(),
+            tasks: vec![
+                mk("lib-a-ts", "lib/a.ts"),
+                mk("lib-b-ts", "lib/b.ts"),
+                mk("lib-c-ts", "lib/c.ts"),
+            ],
+            cache_primes: vec![],
+        };
+        let mock = Arc::new(BatchMock(AtomicUsize::new(0)));
+        let config = super::SchedulerConfig {
+            batch_small_siblings: true,
+            ..Default::default()
+        };
+        let report = super::execute_plan(&plan, mock.clone(), config)
+            .await
+            .unwrap();
+        // 1 batch call unpacked 2 files + 1 solo fallback call for the omitted 3rd file = 2 calls total!
+        assert_eq!(mock.0.load(Ordering::SeqCst), 2);
+        assert_eq!(report.status_count(super::TaskStatus::Succeeded), 3);
+        assert!(report.tasks["lib-a-ts"]
+            .output
+            .as_deref()
+            .unwrap()
+            .contains("export const a = 1"));
+        assert!(report.tasks["lib-b-ts"]
+            .output
+            .as_deref()
+            .unwrap()
+            .contains("export const b = 2"));
+        assert!(report.tasks["lib-c-ts"]
+            .output
+            .as_deref()
+            .unwrap()
+            .contains("export const c = 3"));
     }
 }

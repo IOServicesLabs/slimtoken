@@ -189,6 +189,30 @@ fn entity_words(types: &HashMap<String, bool>) -> BTreeSet<String> {
         .collect()
 }
 
+/// Structural check for whether a manifest file owns shared client state
+/// (a Provider/Context/hook file such as `lib/store.tsx`, `lib/context.tsx`,
+/// or `components/AppProvider.tsx`), independent of filename conventions.
+pub fn is_state_owner_file(file: &ManifestFile) -> bool {
+    let name = stem(&file.path);
+    let lower = file.path.to_ascii_lowercase();
+    name.ends_with("Provider")
+        || name.ends_with("Providers")
+        || lower.ends_with("/store.tsx")
+        || lower == "store.tsx"
+        || lower.ends_with("/context.tsx")
+        || file.exports.iter().any(|line| {
+            let head = code(line);
+            head.contains("createContext")
+                || declared_names(head).iter().any(|decl| {
+                    decl.ends_with("Provider")
+                        || decl.ends_with("Context")
+                        || decl.strip_prefix("use").is_some_and(|rest| {
+                            rest.starts_with(|ch: char| ch.is_ascii_uppercase())
+                        })
+                })
+        })
+}
+
 /// Who names whom in a manifest.
 struct Usage<'a> {
     files: &'a [ManifestFile],

@@ -189,13 +189,14 @@ pub fn fits_single_response(objective: &str) -> bool {
 
 /// Shared architect rules, reused by the full-manifest prompt and by every
 /// split-manifest fragment so contracts stay consistent across calls.
-fn manifest_rules(
+fn manifest_rules_with(
     max_tasks: usize,
     profile: &Profile,
     type_ownership: bool,
     contract: bool,
     page_local: bool,
     semantics: bool,
+    compact_non_python: bool,
 ) -> String {
     let language = profile.planner_rules;
     let ownership = if type_ownership {
@@ -225,6 +226,21 @@ fn manifest_rules(
     } else {
         ""
     };
+    if compact_non_python && profile.name != "python" {
+        return format!(
+            r#"Rules:
+{language}{ownership}{contract}{page_local}{semantics}
+- Prefer the smallest file set that satisfies the objective; every file is
+  written by one worker in parallel against the contracts.
+- Keep the manifest compact: purposes at most 8 words, at most 4 exports per
+  file (unless overridden above), one line per export including annotations.
+- List exported functions/classes/types precisely; pin exact object keys in
+  return and parameter annotations so modules, pages and tests agree.
+- Every operation the objective names for a file must appear as an export.
+- Keep the total task count within {max_tasks} files + test files + 1 README.
+- The README is rendered separately; do not put documentation files in `files`."#
+        );
+    }
     format!(
         r#"Rules:
 {language}{ownership}{contract}{page_local}{semantics}
@@ -321,6 +337,7 @@ pub async fn generate_manifest_plan(
 /// once per run — and, with a stable `cache_key`, once per project across
 /// runs. Objective stays at the top of each user body so same-objective
 /// calls prefix-align past the shared block too.
+#[cfg(test)]
 fn architect_shared_context(
     max_tasks: usize,
     profile: &Profile,
@@ -329,16 +346,37 @@ fn architect_shared_context(
     page_local: bool,
     semantics: bool,
 ) -> String {
+    architect_shared_context_with(
+        max_tasks,
+        profile,
+        type_ownership,
+        contract,
+        page_local,
+        semantics,
+        false,
+    )
+}
+
+fn architect_shared_context_with(
+    max_tasks: usize,
+    profile: &Profile,
+    type_ownership: bool,
+    contract: bool,
+    page_local: bool,
+    semantics: bool,
+    compact_non_python: bool,
+) -> String {
     format!(
         "You are the architect for a greenfield software build. You decide \
          the file layout and the exact interface contracts. Return JSON only.\n\n{}",
-        manifest_rules(
+        manifest_rules_with(
             max_tasks,
             profile,
             type_ownership,
             contract,
             page_local,
-            semantics
+            semantics,
+            compact_non_python,
         )
     )
 }
@@ -511,6 +549,30 @@ pub struct PlanOptions {
     /// waited for it bought nothing. No effect without `staged` or without a
     /// Types-layer file.
     pub types_from_plan: bool,
+    /// Unify the leading contract header of test shards and in-wave wiring
+    /// tasks with `module_head` so modules, tests and wiring share the exact
+    /// same ~6k-token prompt-cache prefix. `false` (default): keep legacy
+    /// headers verbatim.
+    pub unified_test_prefix: bool,
+    /// Shard the in-wave wiring task across N parallel calls (`wiring-1..N`),
+    /// each wiring a balanced slice of consumer paths (~300 out tok / ~1.5 s
+    /// instead of one ~960-tok / ~3.8 s serial call). `0` or `1` (default):
+    /// one `wiring` task.
+    pub wiring_shards: usize,
+    /// Override `Split::part_exports` when splitting long files (e.g. `Some(4)`
+    /// for 4-5 balanced CSS parts where part 1 gets fewer classes to offset
+    /// `:root` + reset styles). `None` (default): use profile defaults.
+    pub css_part_exports: Option<usize>,
+    /// Build role-specific prompt heads instead of sending the full 8k-token
+    /// app contract + React UI rules to CSS parts, pure `lib/*.ts` modules,
+    /// tests and presentational components. Cuts total wave input tokens by
+    /// ~2.5-3.5x while preserving full prefix-cache alignment within each role.
+    pub scoped_heads: bool,
+    /// Promote the store provider (`lib/store.tsx` / `*StoreProvider.tsx`) into
+    /// `Layer::Core` (depending only on `lib/storage.ts` if present) so pages,
+    /// layouts and shell components see the real written `useStore()` code
+    /// instead of guessing its shape. Default off.
+    pub store_in_core: bool,
 }
 
 impl Default for PlanOptions {
@@ -541,6 +603,11 @@ impl Default for PlanOptions {
             semantics: false,
             shell_rule: false,
             types_from_plan: false,
+            unified_test_prefix: false,
+            wiring_shards: 0,
+            css_part_exports: None,
+            scoped_heads: false,
+            store_in_core: false,
         }
     }
 }
@@ -593,7 +660,7 @@ pub fn apply_manifest_passes(manifest: &mut Manifest, profile: &Profile, options
     // exports, `.tsx`/route paths and Data-layer files). A profile whose
     // split glob overlaps those files gets this order.
     if options.split {
-        split_files(manifest, &profile.staging);
+        split_files_with(manifest, &profile.staging, options.css_part_exports);
     }
     if options.tidy {
         apply_data_note(manifest, &profile.staging);
@@ -623,24 +690,53 @@ pub fn apply_manifest_passes(manifest: &mut Manifest, profile: &Profile, options
 /// path is already in the manifest. Idempotent: the joined file has no
 /// exports left to split.
 pub fn split_files(manifest: &mut Manifest, staging: &Staging) {
+    split_files_with(manifest, staging, None);
+}
+
+/// [`split_files`] with an optional `part_exports_override`. When overridden,
+/// part 1 (which also writes `:root` variables, dark theme and base reset)
+/// gets a slightly smaller class share so all parts decode in parallel and
+/// finish together.
+fn split_files_with(
+    manifest: &mut Manifest,
+    staging: &Staging,
+    part_exports_override: Option<usize>,
+) {
     for split in staging.split {
+        let min_exports = part_exports_override
+            .map(|per| (2 * per.max(1)).min(split.min_exports))
+            .unwrap_or(split.min_exports);
         let Some(index) = manifest.files.iter().position(|file| {
-            glob_match(split.glob, &file.path) && file.exports.len() >= split.min_exports
+            glob_match(split.glob, &file.path) && file.exports.len() >= min_exports
         }) else {
             continue;
         };
         let whole = manifest.files[index].clone();
         let dir = whole.path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let per_part = split.part_exports.max(1);
+        let per_part = part_exports_override.unwrap_or(split.part_exports).max(1);
         let count = whole
             .exports
             .len()
             .div_ceil(per_part)
             .clamp(2, split.max_parts.max(2));
-        let size = whole.exports.len().div_ceil(count);
-        let parts: Vec<ManifestFile> = whole
-            .exports
-            .chunks(size)
+        let chunks: Vec<&[String]> = if part_exports_override.is_some() && count >= 3 {
+            // Part 1 carries :root variables + dark theme + base reset (~500
+            // tokens before any class rules), so give it just 1-2 classes to
+            // keep all parts balanced in decode time.
+            let first = if whole.exports.len() >= 10 { 2 } else { 1 };
+            let rest = &whole.exports[first..];
+            let rem_count = count - 1;
+            let rem_size = rest.len().div_ceil(rem_count).max(1);
+            let mut out = vec![&whole.exports[..first]];
+            out.extend(rest.chunks(rem_size));
+            out
+        } else {
+            let size = whole.exports.len().div_ceil(count);
+            whole.exports.chunks(size).collect()
+        };
+        let actual_count = chunks.len();
+        let parts: Vec<ManifestFile> = chunks
+            .into_iter()
             .enumerate()
             .map(|(number, exports)| {
                 let n = (number + 1).to_string();
@@ -657,7 +753,7 @@ pub fn split_files(manifest: &mut Manifest, staging: &Staging) {
                         format!("{dir}/{part}")
                     },
                     purpose: template
-                        .replace("{count}", &count.to_string())
+                        .replace("{count}", &actual_count.to_string())
                         .replace("{n}", &n),
                     exports: exports.to_vec(),
                     ..whole.clone()
@@ -2041,6 +2137,22 @@ pub struct ArchitectOptions {
     /// that `generate_manifest` returns. Nothing is sent when the check finds
     /// no problem (no round runs). `None` (the default): off.
     pub early_manifest: Option<EarlyManifest>,
+    /// Skip LLM export-fragment planning for statically scaffolded files
+    /// (`(profile.scaffold)(path).is_some()`, e.g. `package.json`,
+    /// `tsconfig.json`, `next.config.mjs`) and keep them with `exports: []`.
+    /// Saves 1-2 planning LLM calls (~7.4k input tokens) per run. Default off.
+    pub skip_scaffold_fragments: bool,
+    /// Ask the skeleton call for compact single-line-per-file JSON (cutting
+    /// ~300 output tokens / ~1.2 s on the serial skeleton call) and omit
+    /// Python-only CLI/builtin rules on non-Python profiles (~9k planning
+    /// input tokens saved). Default off.
+    pub compact_skeleton_json: bool,
+    /// Optional leader-first prefix-cache stagger (ms) for parallel export
+    /// fragment rounds (`fragments.len() >= 4`). Fragment 0 starts immediately
+    /// to warm the shared planning prefix (objective + Types exports), and
+    /// siblings release 120 ms after fragment 0's first token (capped at this
+    /// duration). Cuts planning uncached input ~4-5x. Default `None`.
+    pub fragment_stagger_ms: Option<u64>,
 }
 
 /// Where [`ArchitectOptions::early_manifest`] sends the manifest.
@@ -2098,6 +2210,9 @@ impl Default for ArchitectOptions {
             split_pages: None,
             skel_compact: None,
             early_manifest: None,
+            skip_scaffold_fragments: false,
+            compact_skeleton_json: false,
+            fragment_stagger_ms: None,
         }
     }
 }
@@ -2129,13 +2244,14 @@ pub async fn generate_manifest(
     let profile = options
         .profile
         .unwrap_or_else(|| Profile::detect(objective));
-    let shared = architect_shared_context(
+    let shared = architect_shared_context_with(
         max_tasks,
         profile,
         options.type_ownership,
         options.contract,
         options.page_local,
         options.semantics,
+        options.compact_skeleton_json,
     );
     if force_split {
         return split_manifest(client, objective, &shared, options, profile).await;
@@ -2747,6 +2863,11 @@ async fn split_manifest(
     } else {
         ("", String::new())
     };
+    let compact_json_hint = if options.compact_skeleton_json {
+        "\nFormat compactly: put each file object on ONE line (`{\"path\":\"...\",\"purpose\":\"...\"}`), no extra blank lines or multi-line indentation."
+    } else {
+        ""
+    };
     let skeleton_user = format!(
         r#"Design the file manifest for this objective.
 
@@ -2755,7 +2876,7 @@ async fn split_manifest(
 </objective>
 
 Return only this JSON shape — paths and one-sentence purposes ONLY, no
-exports (they come in a later pass), no test files, readme false:{paths_rule}
+exports (they come in a later pass), no test files, readme false:{paths_rule}{compact_json_hint}
 {{
 {paths_key}  "files": [
     {{"path": "{module}", "purpose": "one sentence: what this file is responsible for"}}
@@ -2861,7 +2982,36 @@ exports (they come in a later pass), no test files, readme false:{paths_rule}
     // Before export fragments, so contracts are written against final paths.
     (profile.normalize_skeleton)(&mut skeleton);
 
-    let layout = fragment_layout(&skeleton, options, profile);
+    // `skip_scaffold_fragments`: statically scaffolded toolchain files
+    // (`package.json`, `tsconfig.json`, `next.config.mjs`) always have empty
+    // exports and are rendered deterministically in Rust; skip LLM export
+    // planning for them and re-merge them in skeleton order below.
+    let (scaffolded_files, model_skeleton): (Vec<ManifestFile>, Manifest) =
+        if options.skip_scaffold_fragments {
+            let (scaff, rest): (Vec<_>, Vec<_>) = skeleton
+                .files
+                .iter()
+                .cloned()
+                .partition(|file| (profile.scaffold)(&file.path).is_some());
+            let scaff = scaff
+                .into_iter()
+                .map(|mut file| {
+                    file.exports.clear();
+                    file
+                })
+                .collect();
+            (
+                scaff,
+                Manifest {
+                    files: rest,
+                    ..skeleton.clone()
+                },
+            )
+        } else {
+            (Vec::new(), skeleton.clone())
+        };
+
+    let layout = fragment_layout(&model_skeleton, options, profile);
     let FragmentLayout {
         ref round_one,
         ref round_two,
@@ -2896,7 +3046,19 @@ exports (they come in a later pass), no test files, readme false:{paths_rule}
         .first_launch_ms()
         .unwrap_or_else(|| split_started.elapsed().as_millis() as u64);
     let mut files = if round_two.is_empty() {
-        run_fragments(client, shared, options, &fragments, 0, early).await?
+        let mut planned = run_fragments(client, shared, options, &fragments, 0, early).await?;
+        if !scaffolded_files.is_empty() {
+            planned.extend(scaffolded_files);
+            let order: std::collections::HashMap<&str, usize> = skeleton
+                .files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| (file.path.as_str(), index))
+                .collect();
+            planned
+                .sort_by_key(|file| order.get(file.path.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        planned
     } else {
         let from = fragments.len();
         let (types_prompts, layerless_prompts) = fragments.split_at(types_chunks);
@@ -3033,6 +3195,7 @@ exports (they come in a later pass), no test files, readme false:{paths_rule}
             futures::future::try_join(layerless, typed_then_rest).await?;
         planned.extend(typed);
         planned.extend(rest);
+        planned.extend(scaffolded_files);
         fragments.extend(prompts);
         // Back to skeleton order (the plan and the later passes list files
         // in it).
@@ -3445,13 +3608,10 @@ fn exports_fragment(
         + if options.edges { 600 } else { 0 }
         + if options.examples { 600 } else { 0 }
         + contract_chars;
-    // `core_whole`: a fragment of Core-layer files planned together gets
-    // the pair's limit and budget scaled by its file count.
-    let whole = core_whole
-        && chunk
-            .iter()
-            .all(|file| profile.staging.layer_of(&file.path) == Some(Layer::Core));
-    let (limit, budget) = if whole && chunk.len() > 2 {
+    // Scale char limit and output budget proportionally whenever a fragment
+    // batches more than 2 files (`files_per_fragment > 2` or `core_whole`).
+    let _ = core_whole;
+    let (limit, budget) = if chunk.len() > 2 {
         (pair_limit * chunk.len() / 2, fragment_budget(chunk.len()))
     } else {
         (pair_limit, FRAGMENT_BUDGET)
@@ -3516,25 +3676,59 @@ async fn run_fragments(
     first: usize,
     early: &EarlyFragments<'_>,
 ) -> Result<Vec<ManifestFile>> {
-    let requests = fragments
-        .iter()
-        .enumerate()
-        .map(|(index, fragment)| async move {
+    // Leader-first prefix-cache stagger for parallel fragment batches:
+    // fragment 0 starts immediately and notifies siblings on its first token
+    // (prefill complete), cutting planning uncached input tokens ~4-5x.
+    let stagger_cap = options
+        .fragment_stagger_ms
+        .filter(|&ms| ms > 0 && fragments.len() >= 4);
+    let leader_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+    let requests = fragments.iter().enumerate().map(|(index, fragment)| {
+        let leader_ready = std::sync::Arc::clone(&leader_ready);
+        async move {
             if let Some(started) = early.take(fragment) {
+                if index == 0 {
+                    leader_ready.notify_waiters();
+                }
                 return started.await;
             }
-            let text = complete_fragment_sized(
+            if let Some(cap_ms) = stagger_cap {
+                if index > 0 {
+                    let cap = std::time::Duration::from_millis(cap_ms);
+                    let woke = tokio::select! {
+                        _ = leader_ready.notified() => true,
+                        _ = tokio::time::sleep(cap) => false,
+                    };
+                    if woke {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                }
+            }
+            let label = format!("exports-{}", first + index);
+            let call = complete_fragment_sized(
                 client,
-                &format!("exports-{}", first + index),
+                &label,
                 &fragment.user,
                 shared,
                 options,
                 fragment.budget,
                 |manifest| fragment_paths(manifest) == fragment.expected,
-            )
-            .await?;
+            );
+            let text = if stagger_cap.is_some() && index == 0 {
+                let notify = std::sync::Arc::clone(&leader_ready);
+                let res = crate::client::with_first_token_hook(
+                    std::sync::Arc::new(move |_| notify.notify_waiters()),
+                    call,
+                )
+                .await;
+                leader_ready.notify_waiters();
+                res?
+            } else {
+                call.await?
+            };
             manifest_from_json(&text)
-        });
+        }
+    });
     let mut files = Vec::new();
     for fragment in futures::future::try_join_all(requests).await? {
         files.extend(fragment.files);
@@ -5095,6 +5289,64 @@ fn build_plan_with(
     };
     let mut module_head = profile.module_head.replace("{all}", &all);
     head_rules(&mut module_head);
+    // `scoped_heads`: build compact role-specific prompt heads derived directly
+    // from the active `Profile` (so this works across any language/stack without
+    // hardcoding TS/React rules). CSS parts get only CSS contracts; library
+    // modules get only library contracts + domain conventions; tests share the
+    // exact library contract prefix for immediate Stage-1 cache hits; pure
+    // presentational components get types + CSS + component contracts.
+    let is_css_file = |path: &str| path.ends_with(".css");
+    let state_owner_paths: std::collections::HashSet<String> = manifest
+        .files
+        .iter()
+        .filter(|file| {
+            !profile.staging.is_test(&file.path)
+                && (quality.page_glob.is_empty() || !glob_match(quality.page_glob, &file.path))
+                && (quality.layout_glob.is_empty() || !glob_match(quality.layout_glob, &file.path))
+                && (is_store_path(&file.path) || crate::pagelocal::is_state_owner_file(file))
+        })
+        .map(|file| file.path.clone())
+        .collect();
+    let is_lib_file = |path: &str| {
+        matches!(
+            profile.staging.layer_of(path),
+            Some(Layer::Types | Layer::Data | Layer::Core)
+        ) || state_owner_paths.contains(path)
+    };
+    let lib_all = manifest
+        .files
+        .iter()
+        .filter(|file| is_lib_file(&file.path))
+        .map(|file| manifest.module_line(file, None))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lib_conventions = if options.semantics && !conventions.is_empty() {
+        filter_lib_conventions(&conventions)
+    } else {
+        String::new()
+    };
+    let mut lib_head = profile.module_head.replace("{all}", &lib_all);
+    let lib_contract_prefix_end = lib_head.find("\n\n").map(|at| at + 2).unwrap_or(0);
+    let lib_contract_prefix = lib_head[..lib_contract_prefix_end].to_string();
+    if options.density {
+        lib_head.push_str(profile.density_rule);
+    }
+    if !lib_conventions.is_empty() {
+        lib_head.push_str(&lib_conventions);
+    }
+    let css_all = manifest
+        .files
+        .iter()
+        .filter(|file| is_css_file(&file.path))
+        .map(|file| manifest.module_line(file, None))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let css_head = format!(
+        "Stylesheet contracts:\n{css_all}\n\n\
+         Rules:\n\
+         - Output exactly one fenced ```css code block and nothing else — no explanation, no headers.\n\
+         - Keep CSS clean, compact, and responsive; define every class listed for this file.\n\n"
+    );
     // `page_local`: pages own their features (the fold ran in the passes).
     let page_local = options.page_local && !quality.local_note.is_empty();
     let page_lines = if objective_pages {
@@ -5119,6 +5371,43 @@ fn build_plan_with(
     } else {
         Vec::new()
     };
+    // Deduplicated `page_head` for Stage-2 UI consumers (pages, layouts, shell,
+    // and shared UI components): keeps all `lib/*` contract annotations and
+    // conventions (Validation, Forms, Money, Charts) while omitting duplicated
+    // `Layer::Types` (real source attached), attached `*.css` manifests, and
+    // other pages' private `Local components...` specs.
+    let page_all = manifest
+        .files
+        .iter()
+        .filter(|file| {
+            let omit_types = options.staged
+                && options.deps_first
+                && profile.staging.layer_of(&file.path) == Some(Layer::Types);
+            let omit_css = options.staged
+                && options.deps_first
+                && options.consumers_see_css
+                && is_css_file(&file.path);
+            !omit_types && !omit_css
+        })
+        .map(|file| {
+            let is_page_file =
+                !quality.page_glob.is_empty() && glob_match(quality.page_glob, &file.path);
+            if is_page_file {
+                let short_purpose = file
+                    .purpose
+                    .split("Local components of this file")
+                    .next()
+                    .unwrap_or(&file.purpose)
+                    .trim();
+                format!("- `{}` — {}", file.path, short_purpose)
+            } else {
+                manifest.module_line(file, purposes)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut page_head = profile.module_head.replace("{all}", &page_all);
+    head_rules(&mut page_head);
     // `contract` / `wiring_rules`: the settings fields with their readers.
     let settings = if options.contract || options.wiring_rules {
         crate::contract::settings_fields(manifest, &profile.staging)
@@ -5174,30 +5463,109 @@ fn build_plan_with(
                     .is_some_and(|path| parts.contains(path))
             })
     };
+    let contract_prefix_end = module_head.find("\n\n").map(|at| at + 2).unwrap_or(0);
+    let contract_prefix = &module_head[..contract_prefix_end];
     let wired_in_wave = options.wave_wiring
         && manifest
             .files
             .iter()
             .any(|file| unwired(file) && wiring_consumer(&file.path));
+    let mut wiring_ids: Vec<String> = Vec::new();
     if wired_in_wave {
-        tasks.push(Task {
-            id: WIRING_TASK.to_string(),
-            title: "wiring plan".to_string(),
-            prompt: wiring_prompt_with(objective, &manifest.files, &wiring_extra),
-            deps: Vec::new(),
-            // the wiring answer is a small JSON map (consumer path ->
-            // exports to call); 4096 let a 2.2s decode tail run past
-            // the map. 1536 is generous headroom and shortens the consumer
-            // wait.
-            max_tokens: 1_536,
-            temperature: Some(0.1),
-            require_closed_fences: false,
-            validate_artifact: false,
-            static_output: None,
-            reasoning_effort: None,
-            internal: true,
-            prefix_split: None,
-        });
+        let wave_consumers: Vec<&str> = manifest
+            .files
+            .iter()
+            .filter(|file| {
+                let is_static = (profile.scaffold)(&file.path).is_some()
+                    || (options.split
+                        && (profile.staging.aggregate)(manifest, &file.path).is_some());
+                unwired(file) && wiring_consumer(&file.path) && !is_static
+            })
+            .map(|file| file.path.as_str())
+            .collect();
+        let shard_count = if options.wiring_shards >= 2 && wave_consumers.len() >= 4 {
+            options.wiring_shards.min(wave_consumers.len() / 2).max(1)
+        } else {
+            1
+        };
+        let build_wiring_prompt = |subset: Option<&[&str]>| -> (String, Option<usize>) {
+            let scope_note = match subset {
+                Some(paths) => format!(
+                    "\nOutput entries ONLY for these consumer files (other shards wire the rest): {}.",
+                    paths
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => String::new(),
+            };
+            if options.unified_test_prefix && contract_prefix_end > 0 {
+                // Share the exact byte-identical contract prefix with module
+                // workers (and omit `<objective>`, already in shared_context).
+                let prompt = format!(
+                    "{contract_prefix}Wire this program together.\n\n\
+                     For every file that presents features to the user or drives the program \
+                     (entry points, CLI commands, pages, UI components), list the exports of \
+                     OTHER files it must call so that every feature the objective asks for is \
+                     reachable from the running app, not only from tests. Every export that \
+                     implements a user-facing feature must be called by at least one listed file. \
+                     Name each export as `path:name` with the bare name only (no signature, no \
+                     types), e.g. `lib/store.ts:loadState`. Omit pure library files that call \
+                     nothing. Keep the JSON compact.{scope_note}{wiring_extra}\n\n\
+                     Return only this JSON object, keyed by consumer path:\n\
+                     {{\"calls\": {{\"<consumer path>\": [\"<other path>:<export name>\", \"...\"]}}}}\n"
+                );
+                let split = options.deps_first.then_some(contract_prefix_end);
+                (prompt, split)
+            } else {
+                let extra = format!("{scope_note}{wiring_extra}");
+                (wiring_prompt_with(objective, &manifest.files, &extra), None)
+            }
+        };
+        if shard_count <= 1 {
+            let (prompt, prefix_split) = build_wiring_prompt(None);
+            wiring_ids.push(WIRING_TASK.to_string());
+            tasks.push(Task {
+                id: WIRING_TASK.to_string(),
+                title: "wiring plan".to_string(),
+                prompt,
+                deps: Vec::new(),
+                // the wiring answer is a small JSON map (consumer path ->
+                // exports to call); 4096 let a 2.2s decode tail run past
+                // the map. 1536 is generous headroom and shortens the consumer
+                // wait.
+                max_tokens: 1_536,
+                temperature: Some(0.1),
+                require_closed_fences: false,
+                validate_artifact: false,
+                static_output: None,
+                reasoning_effort: None,
+                internal: true,
+                prefix_split,
+            });
+        } else {
+            let chunk_size = wave_consumers.len().div_ceil(shard_count);
+            for (index, chunk) in wave_consumers.chunks(chunk_size).enumerate() {
+                let id = format!("{WIRING_TASK}-{}", index + 1);
+                let (prompt, prefix_split) = build_wiring_prompt(Some(chunk));
+                wiring_ids.push(id.clone());
+                tasks.push(Task {
+                    id,
+                    title: format!("wiring plan {}", index + 1),
+                    prompt,
+                    deps: Vec::new(),
+                    max_tokens: 1_024,
+                    temperature: Some(0.1),
+                    require_closed_fences: false,
+                    validate_artifact: false,
+                    static_output: None,
+                    reasoning_effort: None,
+                    internal: true,
+                    prefix_split,
+                });
+            }
+        }
     }
     for (index, file) in manifest.files.iter().enumerate() {
         let head = if options.scope_contracts {
@@ -5209,6 +5577,20 @@ fn build_plan_with(
                 module_primes.push(head.clone());
             }
             head
+        } else if options.scoped_heads && !profile.staging.layers.is_empty() {
+            let layer = profile.staging.layer_of(&file.path);
+            if is_css_file(&file.path) {
+                css_head.clone()
+            } else if matches!(layer, Some(Layer::Types | Layer::Data | Layer::Core)) {
+                lib_head.clone()
+            } else if !state_owner_paths.contains(&file.path)
+                && options.staged
+                && options.deps_first
+            {
+                page_head.clone()
+            } else {
+                module_head.clone()
+            }
         } else {
             module_head.clone()
         };
@@ -5245,12 +5627,26 @@ fn build_plan_with(
             purpose = file.purpose,
             exports = manifest.exports_inline(file),
             uses = if wave_consumer {
-                format!(
-                    "\n- Calls: the prerequisite output `{WIRING_TASK}` maps consumer paths \
-                     to the exports each must call; wire every call it lists under `{}` \
-                     into this file's behavior, importing each from its file",
-                    file.path
-                )
+                if wiring_ids.len() == 1 {
+                    format!(
+                        "\n- Calls: the prerequisite output `{}` maps consumer paths \
+                         to the exports each must call; wire every call it lists under `{}` \
+                         into this file's behavior, importing each from its file",
+                        wiring_ids[0], file.path
+                    )
+                } else {
+                    format!(
+                        "\n- Calls: the prerequisite outputs {} map consumer paths \
+                         to the exports each must call; wire every call listed under `{}` \
+                         into this file's behavior, importing each from its file",
+                        wiring_ids
+                            .iter()
+                            .map(|id| format!("`{id}`"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        file.path
+                    )
+                }
             } else if file.uses.is_empty() {
                 String::new()
             } else {
@@ -5266,7 +5662,7 @@ fn build_plan_with(
             title: file.path.clone(),
             prompt,
             deps: if wave_consumer {
-                vec![WIRING_TASK.to_string()]
+                wiring_ids.clone()
             } else {
                 Vec::new()
             },
@@ -5311,11 +5707,33 @@ fn build_plan_with(
     } else {
         ""
     };
-    let mut test_head = profile
-        .test_head
-        .replace("{visibility}", visibility)
-        .replace("{silent}", silent)
-        .replace("{all}", &all);
+    let mut test_head = if options.scoped_heads && !lib_all.is_empty() {
+        let rules_part = profile
+            .test_head
+            .split_once("\n\n")
+            .map(|(_, rest)| rest)
+            .unwrap_or(profile.test_head)
+            .replace("{visibility}", visibility)
+            .replace("{silent}", silent)
+            .replace("{all}", &lib_all);
+        format!("{lib_contract_prefix}Test suite visibility: {visibility}.\n{rules_part}")
+    } else if options.unified_test_prefix && contract_prefix_end > 0 {
+        let rules_part = profile
+            .test_head
+            .split_once("\n\n")
+            .map(|(_, rest)| rest)
+            .unwrap_or(profile.test_head)
+            .replace("{visibility}", visibility)
+            .replace("{silent}", silent)
+            .replace("{all}", &all);
+        format!("{contract_prefix}Test suite visibility: {visibility}.\n{rules_part}")
+    } else {
+        profile
+            .test_head
+            .replace("{visibility}", visibility)
+            .replace("{silent}", silent)
+            .replace("{all}", &all)
+    };
     if options.density {
         test_head.push_str(profile.density_rule);
     }
@@ -5327,7 +5745,60 @@ fn build_plan_with(
     // modules with no quota (huge-arm2 wrote 311 tests against a demand of
     // 120). The head stays byte-identical across shards (cache prime), the
     // module list and quota are the tail.
+    let mut test_shard_deps: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let core_file_index: Vec<(&ManifestFile, String)> = manifest
+        .files
+        .iter()
+        .filter(|f| {
+            profile.staging.layer_of(&f.path) == Some(Layer::Core)
+                && !state_owner_paths.contains(&f.path)
+        })
+        .map(|f| (f, task_id(&f.path)))
+        .collect();
     for shard in test_shards(objective, manifest, profile, options) {
+        if options.scoped_heads && options.staged {
+            let mut wanted: Vec<String> = Vec::new();
+            for mod_path in &shard.modules {
+                if let Some((mfile, mid)) =
+                    core_file_index.iter().find(|(f, _)| &f.path == mod_path)
+                {
+                    if !wanted.contains(mid) {
+                        wanted.push(mid.clone());
+                    }
+                    // Include 1-hop Layer::Core modules referenced by `mfile`
+                    // so `surgical_deps` finds them already completed.
+                    for (other, oid) in &core_file_index {
+                        if oid == mid || wanted.contains(oid) {
+                            continue;
+                        }
+                        let stem = other
+                            .path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&other.path)
+                            .split('.')
+                            .next()
+                            .unwrap_or("");
+                        let mentions = mfile.uses.iter().any(|u| u.starts_with(&other.path))
+                            || mfile.purpose.contains(&other.path)
+                            || mfile.exports.iter().any(|e| e.contains(&other.path))
+                            || (!stem.is_empty()
+                                && stem.len() >= 4
+                                && mfile
+                                    .exports
+                                    .iter()
+                                    .any(|e| e.contains(&format!("lib/{stem}"))));
+                        if mentions {
+                            wanted.push(oid.clone());
+                        }
+                    }
+                }
+            }
+            if !wanted.is_empty() {
+                test_shard_deps.insert(task_id(&shard.path), wanted);
+            }
+        }
         let modules = shard
             .modules
             .iter()
@@ -5392,12 +5863,57 @@ fn build_plan_with(
     }
 
     let see_parts = (options.consumers_see_css && options.split).then_some(profile.is_consumer);
+    // For structural `store_in_core`: collect state-owner task IDs and any
+    // Layer::Core modules each state owner explicitly references in its
+    // manifest entry (`uses`, `purpose`, or `exports`).
+    let mut state_owner_deps: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if options.store_in_core {
+        let core_paths: Vec<(&str, String)> = manifest
+            .files
+            .iter()
+            .filter(|f| profile.staging.layer_of(&f.path) == Some(Layer::Core))
+            .map(|f| (f.path.as_str(), task_id(&f.path)))
+            .collect();
+        for file in manifest
+            .files
+            .iter()
+            .filter(|f| state_owner_paths.contains(&f.path))
+        {
+            let owner_id = task_id(&file.path);
+            let mut deps = Vec::new();
+            for (core_path, core_id) in &core_paths {
+                let stem = core_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(core_path)
+                    .split('.')
+                    .next()
+                    .unwrap_or("");
+                let mentioned = file.uses.iter().any(|u| u.starts_with(core_path))
+                    || file.purpose.contains(core_path)
+                    || file.exports.iter().any(|e| e.contains(core_path))
+                    || (!stem.is_empty()
+                        && stem.len() >= 4
+                        && file
+                            .purpose
+                            .to_ascii_lowercase()
+                            .contains(&stem.to_ascii_lowercase()));
+                if mentioned && !deps.contains(core_id) {
+                    deps.push(core_id.clone());
+                }
+            }
+            state_owner_deps.insert(owner_id, deps);
+        }
+    }
     let staged = options.staged
         && stage_tasks(
             &mut tasks,
             &profile.staging,
             see_parts,
-            options.types_from_plan,
+            options,
+            &state_owner_deps,
+            &test_shard_deps,
         );
     // `deps_first`: the deps now come before the tail, so the staged rule
     // points up.
@@ -5433,9 +5949,7 @@ fn build_plan_with(
         tasks,
         cache_primes,
     };
-    plan.validate_with_limit(
-        ceiling + readme_count + MAX_TEST_SHARDS + usize::from(wired_in_wave),
-    )?;
+    plan.validate_with_limit(ceiling + readme_count + MAX_TEST_SHARDS + wiring_ids.len())?;
     Ok(plan)
 }
 
@@ -5456,15 +5970,68 @@ fn build_plan_with(
 /// not depend on the Types: they get [`TYPES_FROM_PLAN_RULE`] instead of the
 /// staged rule (a Core task the types-win rule after it) and start with the
 /// wave.
+/// True for a store-provider file (`lib/store.tsx`, `src/lib/store.tsx`,
+/// `*StoreProvider.tsx`) that holds app state and exposes `useStore()`.
+pub fn is_store_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == "lib/store.tsx"
+        || lower == "src/lib/store.tsx"
+        || lower.ends_with("/store.tsx")
+        || lower.ends_with("storeprovider.tsx")
+}
+
+/// Keep only the domain/data lines of `semantics::conventions` relevant to
+/// pure `lib/*.ts` modules (Money, Dates, Status, Schedules, Activity,
+/// Catalogs, Optional values, Search), omitting React UI paragraphs
+/// (Loading, Forms, Charts, Validation, Shell) that bloat pure-lib prompts.
+fn filter_lib_conventions(conventions: &str) -> String {
+    const UI_ONLY: &[&str] = &[
+        "- Shell:",
+        "- State:",
+        "- Loading:",
+        "- Forms:",
+        "- Charts:",
+        "- Validation:",
+        "- Domain logic:",
+        "- Search:",
+    ];
+    let mut out = String::new();
+    for line in conventions.lines() {
+        let trimmed = line.trim_start();
+        if UI_ONLY.iter().any(|prefix| trimmed.starts_with(prefix)) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out
+}
+
 fn stage_tasks(
     tasks: &mut [Task],
     staging: &Staging,
     see_parts: Option<fn(&str) -> bool>,
-    types_from_plan: bool,
+    options: &PlanOptions,
+    state_owner_deps: &std::collections::HashMap<String, Vec<String>>,
+    test_shard_deps: &std::collections::HashMap<String, Vec<String>>,
 ) -> bool {
+    let types_from_plan = options.types_from_plan;
+    let store_in_core = options.store_in_core;
+    let data_named_fields = options.scoped_heads;
+    let is_owner = |task: &Task| {
+        store_in_core
+            && !staging.is_test(&task.title)
+            && (state_owner_deps.contains_key(&task.id) || is_store_path(&task.title))
+    };
     let staged = |task: &Task| {
         if task.static_output.is_some() || task.internal {
             return None;
+        }
+        if is_owner(task) {
+            return Some(Layer::Core);
         }
         staging.layer_of(&task.title)
     };
@@ -5491,6 +6058,23 @@ fn stage_tasks(
     };
     let types = ids_of(Layer::Types);
     let core = ids_of(Layer::Core);
+    // Pure non-UI core files (for tests, which don't need client state providers).
+    let core_non_store: Vec<String> = tasks
+        .iter()
+        .filter(|task| staged(task) == Some(Layer::Core) && !is_owner(task))
+        .map(|task| task.id.clone())
+        .collect();
+    // Fallback storage module id when a state owner's manifest entry didn't
+    // name its persistence dependency explicitly.
+    let storage_ids: Vec<String> = tasks
+        .iter()
+        .filter(|task| {
+            staged(task) == Some(Layer::Core)
+                && !is_owner(task)
+                && (task.title.ends_with("/storage.ts") || task.title == "storage.ts")
+        })
+        .map(|task| task.id.clone())
+        .collect();
     let mut any = false;
     for task in tasks.iter_mut() {
         let Some(layer) = staged(task) else {
@@ -5508,10 +6092,30 @@ fn stage_tasks(
         // declarations, so Data and Core start with it, not after it.
         let early = types_from_plan && layer != Layer::Consumer && !types.is_empty();
         let mut wanted = if early { Vec::new() } else { types.clone() };
+        if is_owner(task) && !early {
+            // When not running types_from_plan (parallel Stage 1), attach the
+            // core modules this state owner references so it sees their code.
+            // Under `types_from_plan`, start at t=0 of Stage 1 alongside the
+            // other core modules (their exact signatures are already in the
+            // prompt) so Stage 1 never serializes behind `storage.ts`.
+            if let Some(explicit) = state_owner_deps.get(&task.id).filter(|d| !d.is_empty()) {
+                wanted.extend(explicit.iter().cloned());
+            } else {
+                wanted.extend(storage_ids.iter().cloned());
+            }
+        }
         // (Measured in the bench: pages that start before the Core code is
         // written save 2 s and then fail the build in 4 of 6 runs.)
         if layer == Layer::Consumer {
-            wanted.extend(core.iter().cloned());
+            if staging.is_test(&task.title) {
+                if let Some(fine) = test_shard_deps.get(&task.id).filter(|d| !d.is_empty()) {
+                    wanted.extend(fine.iter().cloned());
+                } else {
+                    wanted.extend(core_non_store.iter().cloned());
+                }
+            } else {
+                wanted.extend(core.iter().cloned());
+            }
             if see_parts.is_some_and(|see| see(&task.title)) && !staging.is_test(&task.title) {
                 wanted.extend(parts.iter().cloned());
             }
@@ -5531,11 +6135,20 @@ fn stage_tasks(
             task.prompt.push_str(TYPES_FROM_PLAN_RULE);
             if layer == Layer::Core {
                 task.prompt.push_str(staging.types_win_rule);
+            } else if layer == Layer::Data && data_named_fields {
+                task.prompt.push_str(DATA_NAMED_FIELDS_RULE);
             }
         }
     }
     any
 }
+
+/// General accuracy rule appended to `Layer::Data` tasks (e.g. seed/fixture
+/// modules) when written in parallel with types (`types_from_plan`): avoids
+/// missing type imports and positional-tuple argument swaps.
+const DATA_NAMED_FIELDS_RULE: &str = "\nImport every referenced type from the types module, and \
+construct records with explicit named fields matching every required field of their type (avoid \
+positional-argument helper tuples).";
 
 /// Added to a Data or Core task that starts with the Types files
 /// (`PlanOptions::types_from_plan`), in place of the staged rule. It also
@@ -10470,5 +11083,227 @@ mod types_paths_tests {
             false,
         );
         assert!(request.user.contains("Purpose of lib/tasks.ts."));
+    }
+
+    #[test]
+    fn unified_test_prefix_and_wiring_shards_share_contract_prefix() {
+        let mut manifest = Manifest {
+            files: vec![
+                ManifestFile {
+                    path: "lib/types.ts".into(),
+                    purpose: "Shared types.".into(),
+                    exports: vec!["export interface Item { id: string }".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "lib/items.ts".into(),
+                    purpose: "Item operations.".into(),
+                    exports: vec!["export function listItems(): Item[]".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "app/page.tsx".into(),
+                    purpose: "Home page.".into(),
+                    exports: vec!["export default function Home()".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "app/items/page.tsx".into(),
+                    purpose: "Items page.".into(),
+                    exports: vec!["export default function Items()".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "app/reports/page.tsx".into(),
+                    purpose: "Reports page.".into(),
+                    exports: vec!["export default function Reports()".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "app/settings/page.tsx".into(),
+                    purpose: "Settings page.".into(),
+                    exports: vec!["export default function Settings()".into()],
+                    uses: Vec::new(),
+                },
+                ManifestFile {
+                    path: "app/globals.css".into(),
+                    purpose: "Styles.".into(),
+                    exports: (1..=16).map(|n| format!(".c{n}  // class {n}")).collect(),
+                    uses: Vec::new(),
+                },
+            ],
+            test_files: vec![ManifestFile {
+                path: "tests/all.test.ts".into(),
+                purpose: "Tests.".into(),
+                exports: Vec::new(),
+                uses: Vec::new(),
+            }],
+            readme: false,
+        };
+        let options = PlanOptions {
+            staged: true,
+            split: true,
+            wave_wiring: true,
+            wiring_rules: true,
+            deps_first: true,
+            unified_test_prefix: true,
+            wiring_shards: 2,
+            css_part_exports: Some(4),
+            ..PlanOptions::default()
+        };
+        let plan = plan_from_manifest(
+            "Build a Next.js app.",
+            &manifest,
+            32,
+            Some(&crate::profile::NEXTJS),
+            &options,
+        )
+        .unwrap();
+        let module_task = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "lib/items.ts")
+            .unwrap();
+        let test_task = plan
+            .tasks
+            .iter()
+            .find(|t| t.title.starts_with("tests/"))
+            .unwrap();
+        let wiring_tasks: Vec<&Task> = plan
+            .tasks
+            .iter()
+            .filter(|t| t.id.starts_with("wiring-"))
+            .collect();
+        assert_eq!(wiring_tasks.len(), 2);
+        let contract_end = module_task.prompt.find("\n\n").unwrap() + 2;
+        assert!(test_task
+            .prompt
+            .starts_with(&module_task.prompt[..contract_end]));
+        for w in &wiring_tasks {
+            assert!(w.prompt.starts_with(&module_task.prompt[..contract_end]));
+        }
+        // CSS split with part_exports = 4 produces 4 parts with smaller part 1.
+        apply_manifest_passes(&mut manifest, &crate::profile::NEXTJS, &options);
+        let css_parts: Vec<&ManifestFile> = manifest
+            .files
+            .iter()
+            .filter(|f| f.path.starts_with("app/styles/part"))
+            .collect();
+        assert_eq!(css_parts.len(), 4);
+        assert!(css_parts[0].exports.len() < css_parts[1].exports.len());
+    }
+
+    #[test]
+    fn scoped_heads_and_store_in_core_trim_prompts_and_stage_store_early() {
+        let manifest = Manifest {
+            files: vec![
+                ManifestFile {
+                    path: "lib/types.ts".into(),
+                    purpose: "types".into(),
+                    exports: vec!["export interface Item { id: string }".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "lib/storage.ts".into(),
+                    purpose: "storage".into(),
+                    exports: vec!["export function loadState(): Item[]".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "lib/items.ts".into(),
+                    purpose: "items".into(),
+                    exports: vec!["export function count(xs: Item[]): number".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "lib/store.tsx".into(),
+                    purpose: "app store provider".into(),
+                    exports: vec!["export function useStore()".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "components/Badge.tsx".into(),
+                    purpose: "presentational badge".into(),
+                    exports: vec!["export function Badge()".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "app/page.tsx".into(),
+                    purpose: "home".into(),
+                    exports: vec!["export default function HomePage()".into()],
+                    uses: vec![],
+                },
+                ManifestFile {
+                    path: "app/globals.css".into(),
+                    purpose: "styles".into(),
+                    exports: vec![".card".into(), ".badge".into()],
+                    uses: vec![],
+                },
+            ],
+            test_files: vec![ManifestFile {
+                path: "tests/items.test.ts".into(),
+                purpose: "tests".into(),
+                exports: vec![],
+                uses: vec![],
+            }],
+            readme: false,
+        };
+        let options = PlanOptions {
+            staged: true,
+            deps_first: true,
+            types_from_plan: true,
+            scoped_heads: true,
+            store_in_core: true,
+            ..PlanOptions::default()
+        };
+        let plan = plan_from_manifest(
+            "Build a Next.js tracker app.",
+            &manifest,
+            32,
+            Some(&crate::profile::NEXTJS),
+            &options,
+        )
+        .unwrap();
+        let css = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "app/globals.css")
+            .unwrap();
+        let lib = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "lib/items.ts")
+            .unwrap();
+        let store = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "lib/store.tsx")
+            .unwrap();
+        let page = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "app/page.tsx")
+            .unwrap();
+        let test = plan
+            .tasks
+            .iter()
+            .find(|t| t.title == "tests/items.test.ts")
+            .unwrap();
+
+        // Scoped heads keep CSS and lib prompts free of unrelated contracts
+        // while preserving the active profile's native rules.
+        assert!(css.prompt.starts_with("Stylesheet contracts:"));
+        assert!(!css.prompt.contains("app/page.tsx"));
+        assert!(lib.prompt.contains("lib/items.ts"));
+        assert!(!lib.prompt.contains("app/page.tsx"));
+        // Tests share the exact lib contract prefix with lib/*.ts.
+        let lib_prefix_end = lib.prompt.find("\n\n").unwrap() + 2;
+        assert!(test.prompt.starts_with(&lib.prompt[..lib_prefix_end]));
+        // store_in_core: under types_from_plan, lib/store.tsx starts in Stage 1
+        // with no serialization behind storage.ts, and consumers depend on
+        // lib/store.tsx while tests do not.
+        assert!(store.deps.is_empty());
+        assert!(page.deps.contains(&"lib-store-tsx".to_string()));
+        assert!(!test.deps.contains(&"lib-store-tsx".to_string()));
     }
 }

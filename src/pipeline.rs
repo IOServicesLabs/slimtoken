@@ -298,6 +298,59 @@ impl BuildOptions<'_> {
             preset.apply_architect(&mut self.architect);
             preset.apply_plan(&mut self.plan, profile);
         }
+        if self.plan.staged {
+            let plan_def = PlanOptions::default();
+            if self.plan.deps_first == plan_def.deps_first {
+                self.plan.deps_first = true;
+            }
+            if self.plan.unified_test_prefix == plan_def.unified_test_prefix {
+                self.plan.unified_test_prefix = true;
+            }
+            if self.plan.css_part_exports == plan_def.css_part_exports {
+                self.plan.css_part_exports = Some(4);
+            }
+            if self.plan.scoped_heads == plan_def.scoped_heads {
+                self.plan.scoped_heads = true;
+            }
+            if self.plan.store_in_core == plan_def.store_in_core {
+                self.plan.store_in_core = true;
+            }
+            if self.plan.shell_rule == plan_def.shell_rule {
+                self.plan.shell_rule = true;
+            }
+            let arch_def = ArchitectOptions::default();
+            if self.architect.skip_scaffold_fragments == arch_def.skip_scaffold_fragments {
+                self.architect.skip_scaffold_fragments = true;
+            }
+            if self.architect.compact_skeleton_json == arch_def.compact_skeleton_json {
+                self.architect.compact_skeleton_json = true;
+            }
+            if self.architect.files_per_fragment == arch_def.files_per_fragment {
+                self.architect.files_per_fragment = 3;
+            }
+            if self.architect.fragment_stagger_ms == arch_def.fragment_stagger_ms {
+                self.architect.fragment_stagger_ms = Some(1_200);
+            }
+            let sched_def = SchedulerConfig::default();
+            if self.scheduler.prefix_stagger_ms == sched_def.prefix_stagger_ms {
+                self.scheduler.prefix_stagger_ms = Some(2_000);
+            }
+            if self.scheduler.compact_css_deps == sched_def.compact_css_deps {
+                self.scheduler.compact_css_deps = true;
+            }
+            if self.scheduler.surgical_deps == sched_def.surgical_deps {
+                self.scheduler.surgical_deps = true;
+            }
+            if self.scheduler.compact_code_deps == sched_def.compact_code_deps {
+                self.scheduler.compact_code_deps = true;
+            }
+            if self.scheduler.batch_small_siblings == sched_def.batch_small_siblings {
+                self.scheduler.batch_small_siblings = true;
+            }
+            if self.scheduler.tail_hedge_min_cps == sched_def.tail_hedge_min_cps {
+                self.scheduler.tail_hedge_min_cps = Some(1_050);
+            }
+        }
         self.sink = if self.plan.staged {
             stack_sink(profile)
         } else {

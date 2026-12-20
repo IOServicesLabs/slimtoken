@@ -426,6 +426,185 @@ fn readme_without_parts(text: &str, path: &str, parts: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Compact projection of a CSS task's output for non-CSS consumers (`.tsx`
+/// pages and components): keeps every defined CSS selector, `@keyframes` name
+/// and custom property (`--var`) while stripping declaration bodies
+/// (`padding: ...; color: ...;`). Consumers only need real class names and
+/// tokens; full CSS bodies cost ~2,500 tokens per consumer (~40k tokens per
+/// wave) without adding selector fidelity.
+///
+/// Short sheets (`<= 400` chars) or import-only sheets are returned verbatim.
+pub fn compact_css_for_consumer(output: &str) -> String {
+    let body = file_text("sheet.css", output);
+    if body.len() <= 400 || !body.contains('{') {
+        return output.to_string();
+    }
+    // Strip /* ... */ comments while keeping newlines for clean splitting.
+    let mut stripped = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+            stripped.push(' ');
+        } else {
+            stripped.push(ch);
+        }
+    }
+
+    let mut vars: BTreeSet<String> = BTreeSet::new();
+    let mut selectors: Vec<(String, bool)> = Vec::new();
+    let mut seen_sel: BTreeSet<String> = BTreeSet::new();
+    let mut keyframes: Vec<String> = Vec::new();
+    let mut seen_kf: BTreeSet<String> = BTreeSet::new();
+
+    // Collect custom property definitions (`--foo:`).
+    for (at, _) in stripped.match_indices("--") {
+        let before_ok = at == 0
+            || matches!(
+                stripped.as_bytes()[at - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b';'
+            );
+        if !before_ok {
+            continue;
+        }
+        let name: String = stripped[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let after = &stripped[at + name.len()..];
+        if name.len() > 2 && after.trim_start().starts_with(':') {
+            vars.insert(name);
+        }
+    }
+
+    // Walk top-level and @media/@supports/@layer blocks to collect selectors
+    // and structurally detect full-viewport layout shell rules from their
+    // actual declarations (e.g. `100vh`/`100dvh` + `display: grid`/`flex`).
+    let mut depth = 0usize;
+    // Stack of block kinds: true = nested at-rule container (@media/@supports/@layer),
+    // false = declaration block or @keyframes.
+    let mut container_stack: Vec<bool> = Vec::new();
+    let mut header = String::new();
+    let mut active_rule_indices: Vec<usize> = Vec::new();
+    let mut rule_body = String::new();
+    for ch in stripped.chars() {
+        match ch {
+            '{' => {
+                let in_selector_ctx = container_stack.iter().all(|&is_container| is_container);
+                let trimmed = header.trim();
+                let is_at_container = trimmed.starts_with("@media")
+                    || trimmed.starts_with("@supports")
+                    || trimmed.starts_with("@layer")
+                    || trimmed.starts_with("@container");
+                let is_keyframes =
+                    trimmed.starts_with("@keyframes") || trimmed.starts_with("@-webkit-keyframes");
+                if in_selector_ctx {
+                    if is_keyframes {
+                        let clean: String =
+                            trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if seen_kf.insert(clean.clone()) {
+                            keyframes.push(clean);
+                        }
+                    } else if !is_at_container && !trimmed.is_empty() && !trimmed.starts_with('@') {
+                        active_rule_indices.clear();
+                        rule_body.clear();
+                        for part in trimmed.split(',') {
+                            let clean: String =
+                                part.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !clean.is_empty() && seen_sel.insert(clean.clone()) {
+                                let idx = selectors.len();
+                                selectors.push((clean, false));
+                                active_rule_indices.push(idx);
+                            }
+                        }
+                    }
+                }
+                depth += 1;
+                container_stack.push(in_selector_ctx && is_at_container);
+                header.clear();
+            }
+            '}' => {
+                if !active_rule_indices.is_empty() && container_stack.last().copied() == Some(false)
+                {
+                    let body_lower = rule_body.to_ascii_lowercase();
+                    let full_viewport =
+                        body_lower.contains("100vh") || body_lower.contains("100dvh");
+                    let multi_region_layout = body_lower.contains("grid-template-columns")
+                        || body_lower.contains("grid-template-rows")
+                        || (body_lower.contains("display")
+                            && (body_lower.contains("grid") || body_lower.contains("flex")));
+                    if full_viewport && multi_region_layout {
+                        for &idx in &active_rule_indices {
+                            // Tag only simple class selectors (not `body`/`html`/:root).
+                            let sel = &selectors[idx].0;
+                            if sel.starts_with('.') && !sel.contains(' ') && !sel.contains(':') {
+                                selectors[idx].1 = true;
+                            }
+                        }
+                    }
+                    active_rule_indices.clear();
+                    rule_body.clear();
+                }
+                depth = depth.saturating_sub(1);
+                container_stack.pop();
+                header.clear();
+            }
+            ';' => {
+                if container_stack.iter().all(|&is_container| is_container) {
+                    header.clear();
+                } else if !active_rule_indices.is_empty() {
+                    rule_body.push(ch);
+                }
+            }
+            _ => {
+                if depth == 0 || container_stack.iter().all(|&is_container| is_container) {
+                    header.push(ch);
+                } else if !active_rule_indices.is_empty() {
+                    rule_body.push(ch);
+                }
+            }
+        }
+    }
+
+    if selectors.is_empty() && vars.is_empty() && keyframes.is_empty() {
+        return output.to_string();
+    }
+
+    let mut out = String::from("```css\n/* Compact CSS index (selectors & variables only) */\n");
+    if !vars.is_empty() {
+        let var_list: Vec<&str> = vars.iter().map(String::as_str).collect();
+        out.push_str("/* Variables: ");
+        out.push_str(&var_list.join(", "));
+        out.push_str(" */\n");
+    }
+    if !keyframes.is_empty() {
+        out.push_str("/* Keyframes: ");
+        out.push_str(&keyframes.join(", "));
+        out.push_str(" */\n");
+    }
+    for (sel, is_shell) in &selectors {
+        out.push_str(sel);
+        if *is_shell {
+            out.push_str(" {} /* full-viewport layout shell; do not nest inside pages */\n");
+        } else {
+            out.push_str(" {}\n");
+        }
+    }
+    out.push_str("```");
+    // Only return compact version if it is actually shorter.
+    if out.len() < output.len() {
+        out
+    } else {
+        output.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,5 +875,33 @@ mod tests {
         );
         assert_eq!(prompt, "Write `app/globals.css`.");
         assert_eq!(prefix, None);
+    }
+
+    #[test]
+    fn compact_css_keeps_selectors_and_variables_and_drops_bodies() {
+        let css = format!(
+            "```css\n/* reset */\n:root {{\n  --bg: #ffffff;\n  --accent: #2563eb;\n  --text: #111827;\n}}\n\
+             :root[data-theme=\"dark\"] {{\n  --bg: #0f172a;\n  --accent: #60a5fa;\n}}\n\
+             .card, .panel {{\n  background: var(--bg);\n  padding: 1rem 1.5rem;\n  border-radius: 8px;\n  box-shadow: 0 2px 8px rgba(0,0,0,0.08);\n  {}\n}}\n\
+             @media (max-width: 768px) {{\n  .card {{ padding: 0.5rem; }}\n  .mobile-nav {{ display: flex; gap: 8px; }}\n}}\n\
+             @keyframes fadeIn {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}\n```",
+            "margin: 0; ".repeat(35)
+        );
+        let compact = compact_css_for_consumer(&css);
+        assert!(
+            compact.len() * 2 < css.len(),
+            "expected >2x shrinkage: {compact}"
+        );
+        assert!(
+            compact.contains("--bg") && compact.contains("--accent") && compact.contains("--text")
+        );
+        assert!(compact.contains(":root {}"));
+        assert!(compact.contains(":root[data-theme=\"dark\"] {}"));
+        assert!(compact.contains(".card {}"));
+        assert!(compact.contains(".panel {}"));
+        assert!(compact.contains(".mobile-nav {}"));
+        assert!(compact.contains("@keyframes fadeIn"));
+        assert!(!compact.contains("box-shadow"));
+        assert!(!compact.contains("padding: 1rem"));
     }
 }

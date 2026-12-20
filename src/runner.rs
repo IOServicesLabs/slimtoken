@@ -162,6 +162,12 @@ impl SchedulerOverrides {
             continue_truncated: base.continue_truncated,
             continue_runaway_tokens: base.continue_runaway_tokens,
             file_min_tokens: base.file_min_tokens,
+            prefix_stagger_ms: base.prefix_stagger_ms,
+            compact_css_deps: base.compact_css_deps,
+            surgical_deps: base.surgical_deps,
+            compact_code_deps: base.compact_code_deps,
+            batch_small_siblings: base.batch_small_siblings,
+            tail_hedge_min_cps: base.tail_hedge_min_cps,
         }
     }
 }
